@@ -1,0 +1,28 @@
+# Local Python environments and caches
+.venv/
+*.egg-info/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.prefect-runtime/
+.prefect/
+.uv-cache/
+
+# Runtime logs and locks
+*.log
+*.lock
+!uv.lock
+logs/
+
+# Large inputs and generated trading artifacts
+train_data/
+signals/
+rebalance_plan/
+target_position/
+timing_signals/*.csv
+!timing_signals/timing_signal.example.csv
+market_timing/*.csv
+
+# Local model artifacts
+model/feature_to_signal_pipeline.zip
+model/feature_to_signal_pipeline/daily_stock_counts.csv

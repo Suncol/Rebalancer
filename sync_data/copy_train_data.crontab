@@ -1,0 +1,16 @@
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CRON_TZ=Asia/Shanghai
+
+# Legacy rollback only. Prefect deployments in orchestration/serve.py own these
+# schedules in production; never enable both mechanisms.
+
+# Copy training data every day at 03:50 and 09:00 (server local time: Asia/Shanghai).
+50 3 * * * /home/sunc/code/Rebalancer/sync_data/copy_train_data.sh >> /home/sunc/code/Rebalancer/train_data/.copy_train_data.log 2>&1
+0 9 * * * /home/sunc/code/Rebalancer/sync_data/copy_train_data.sh >> /home/sunc/code/Rebalancer/train_data/.copy_train_data.log 2>&1
+
+# Refresh at 09:00; require the XSHG T-2 close signal and retry every 30s until 09:34.
+0 9 * * * /home/sunc/code/Rebalancer/sync_data/copy_market_timing_data.sh >> /home/sunc/code/Rebalancer/market_timing/.copy_market_timing_data.log 2>&1
+
+# Refresh at 13:00; retry every 30s until the 13:08 timing event starts.
+0 13 * * * /home/sunc/code/Rebalancer/sync_data/copy_noon_data.sh >> /home/sunc/code/Rebalancer/market_timing/.copy_noon_data.log 2>&1

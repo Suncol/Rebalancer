@@ -1,0 +1,7 @@
+numpy>=1.21
+pandas>=1.5
+pyarrow>=10
+lightgbm>=3.3
+scikit-learn>=1.1
+joblib>=1.2
+exchange-calendars>=4.5

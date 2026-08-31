@@ -1,0 +1,12 @@
+[Unit]
+Description=Feature-to-signal live pipeline (%i slot)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=sunc
+Group=sunc
+WorkingDirectory=/home/sunc/code/Rebalancer/model/feature_to_signal_pipeline
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/model/feature_to_signal_pipeline/run_live_daily_signal.py --config /home/sunc/code/Rebalancer/model/feature_to_signal_pipeline/config.live.ini --slot %i
+TimeoutStartSec=6h

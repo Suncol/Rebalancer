@@ -1,0 +1,13 @@
+# BEGIN trading_pipeline intraday rebalance
+CRON_TZ=Asia/Shanghai
+
+# Legacy rollback only; do not enable with the Prefect runner.
+# Seconds, XSHG filtering, locking, dependency checks, and logs are handled by the runner.
+20 9 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event signal
+25 9 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event 0930
+29 9 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event 0930_sync
+34 9 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event 0936
+35 10 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event 1035
+8 13 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event 1310
+4 14 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/get_position/deploy/cron/run_intraday_event.py --event 1405
+# END trading_pipeline intraday rebalance

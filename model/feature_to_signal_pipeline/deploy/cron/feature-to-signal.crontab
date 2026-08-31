@@ -1,0 +1,8 @@
+# BEGIN trading_pipeline feature-to-signal
+CRON_TZ=Asia/Shanghai
+
+# Legacy rollback only; do not enable with the Prefect runner.
+# XSHG filtering, the live-pipeline lock, the six-hour timeout, and logs are handled by the runner.
+0 4 * * * /home/sunc/code/Rebalancer/model/feature_to_signal_pipeline/deploy/cron/run_live_signal_slot.sh 0400
+5 9 * * * /home/sunc/code/Rebalancer/model/feature_to_signal_pipeline/deploy/cron/run_live_signal_slot.sh 0910
+# END trading_pipeline feature-to-signal

@@ -1,0 +1,25 @@
+{
+  "repository_root": "..",
+  "position_config": "get_position/config.json",
+  "level2_root": "/home/level2_his",
+  "data_root": "fake_portfolio/data",
+  "record_root": "/home/zhengzq/record_20260811",
+  "bootstrap": {
+    "window_start": "09:30:00.000",
+    "target_time": "11:30:00.000"
+  },
+  "level2": {
+    "schema_name": "canonical_mdl_events",
+    "schema_version": "4",
+    "price_scale": 10000,
+    "quantity_scale": 1,
+    "amount_scale": 10000,
+    "allow_reference_price_fallback": true
+  },
+  "costs": {
+    "commission_rate": 0.0001,
+    "minimum_commission": 0,
+    "sell_stamp_duty_rate": 0.0005,
+    "transfer_fee_rate": 0
+  }
+}

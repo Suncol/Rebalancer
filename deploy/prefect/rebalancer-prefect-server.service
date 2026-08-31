@@ -1,0 +1,19 @@
+[Unit]
+Description=Rebalancer Prefect API server
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/sunc/code/Rebalancer
+Environment=PREFECT_HOME=/home/sunc/code/Rebalancer/.prefect-runtime
+Environment=PREFECT_SERVER_MEMO_STORE_PATH=/home/sunc/code/Rebalancer/.prefect-runtime/memo_store.toml
+Environment=PREFECT_SERVER_ANALYTICS_ENABLED=false
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=no_proxy=127.0.0.1,localhost
+ExecStart=/home/sunc/code/Rebalancer/.venv/bin/prefect server start --host 127.0.0.1 --port 4200
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target

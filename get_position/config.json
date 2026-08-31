@@ -1,0 +1,95 @@
+{
+  "portfolio": {
+    "capital": 10000000,
+    "account_nominal_value_peak": 10000000,
+    "timing_exposure_scale": 0.7,
+    "invest_ratio": 0.7,
+    "max_security_weight": 0.005,
+    "max_industry_weight": 0.1,
+    "lot_size": 100,
+    "minimum_signal": null
+  },
+  "intraday": {
+    "opening_restore_max_buy_peak_rate": 0.04,
+    "max_stage_turnover_rate": 0.02,
+    "target_value_tolerance_peak_rate": 0.005,
+    "excluded_bottom_count": 2000,
+    "morning_phase1_exposure_change_fraction": 0.60,
+    "afternoon_phase1_exposure_change_fraction": 0.50,
+    "price_mode": "current",
+    "price_cutoffs": {
+      "0930": "09:30:00.000",
+      "0936": "09:36:00.000",
+      "1310": "13:09:10.000"
+    },
+    "price_time_slices": {
+      "1310": {
+        "lookback_seconds": 60,
+        "expanded_lookback_seconds": 300,
+        "ordering_grace_milliseconds": 5000
+      }
+    },
+    "timing_signal_root": "timing_signals",
+    "timing_state_root": "market_timing/state",
+    "timing_audit_root": "market_timing/output",
+    "state_root": "target_position/intraday",
+    "order_root": "rebalance_plan",
+    "stage_filename_template": "zzq_portfolio_{trade_date}_{window}.csv"
+  },
+  "trading_units": {
+    "quantity_step_shares": 100,
+    "default_minimum_shares": 100,
+    "star_market_minimum_shares": 200,
+    "star_market_prefixes": ["688", "689"]
+  },
+  "paths": {
+    "feature_path": "train_data/features_use_industry_true.parquet",
+    "signal_root": "signals",
+    "daily_his_root": "/home/daily_his",
+    "output_root": "target_position"
+  },
+  "industry": {
+    "snapshot_filename": "tonglian.parquet",
+    "exposure_prefix": "dy1d_exposure_sw21."
+  },
+  "price": {
+    "mode": "reference_close",
+    "reference_close": {
+      "column": "mkt_equd.CLOSE_PRICE"
+    },
+    "current": {
+      "provider": "mdl_backup",
+      "backup_root": "/home/sunc/L2Flow/MDL/msg_backup",
+      "date": "signal_date",
+      "fallback_to_reference_close": true,
+      "chunk_rows": 250000,
+      "encoding": "utf-8",
+      "shanghai": {
+        "filename": "mdl_4_4_0.csv",
+        "security_column": "SecurityID",
+        "price_column": "LastPrice",
+        "time_column": "UpdateTime",
+        "sequence_column": "SeqNo",
+        "filters": {}
+      },
+      "shenzhen": {
+        "filename": "mdl_6_28_0.csv",
+        "security_column": "SecurityID",
+        "price_column": "LastPrice",
+        "time_column": "UpdateTime",
+        "sequence_column": "SeqNo",
+        "filters": {
+          "MDStreamID": "010",
+          "SecurityIDSource": "102"
+        }
+      }
+    },
+    "realtime": {
+      "provider": "placeholder"
+    }
+  },
+  "output": {
+    "filename_template": "zzq_portfolio_{signal_date}.csv",
+    "write_audit": true
+  }
+}

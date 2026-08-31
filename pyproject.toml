@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rebalancer"
+version = "0.1.0"
+description = "Prefect-orchestrated A-share signal, timing, rebalance, and Level-2 accounting pipeline"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+  "exchange-calendars>=4.13,<5",
+  "joblib>=1.5,<2",
+  "lightgbm>=4.6,<5",
+  "matplotlib>=3.10,<4",
+  "numpy>=2.2,<3",
+  "pandas>=2.3,<3",
+  "prefect>=3.4,<4",
+  "pyarrow>=20,<26",
+  "scikit-learn>=1.7,<2",
+  "scipy>=1.15,<2",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4,<10",
+]
+
+[project.scripts]
+rebalancer-auto = "orchestration.cli:auto_main"
+rebalancer-manual = "orchestration.cli:manual_main"
+rebalancer-serve = "orchestration.serve:main"
+timing-position-code = "market_timing.calculate_position_codes:main"
+timing-manual-override = "market_timing.run_manual_timing_position:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = [
+  "fake_portfolio*",
+  "get_position*",
+  "market_timing*",
+  "orchestration*",
+]
+
+[tool.pytest.ini_options]
+testpaths = [
+  "fake_portfolio/tests",
+  "get_position/tests",
+  "market_timing/tests",
+  "orchestration/tests",
+  "sync_data/tests",
+]
+addopts = "-ra"

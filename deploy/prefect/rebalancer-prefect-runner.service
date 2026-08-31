@@ -1,0 +1,21 @@
+[Unit]
+Description=Rebalancer Prefect local runner and schedules
+After=network.target rebalancer-prefect-server.service
+Requires=rebalancer-prefect-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/sunc/code/Rebalancer
+Environment=PREFECT_HOME=/home/sunc/code/Rebalancer/.prefect-runtime
+Environment=PREFECT_API_URL=http://127.0.0.1:4200/api
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=no_proxy=127.0.0.1,localhost
+Environment=PYTHONUNBUFFERED=1
+Environment=TZ=Asia/Shanghai
+ExecStart=/home/sunc/code/Rebalancer/.venv/bin/rebalancer-serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

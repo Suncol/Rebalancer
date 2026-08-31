@@ -1,0 +1,7 @@
+# BEGIN trading_pipeline fake portfolio EOD
+CRON_TZ=Asia/Shanghai
+
+# Legacy rollback only; do not enable with the Prefect runner.
+# XSHG session filtering, readiness checks, locking, and logs are handled by the runner.
+30 20 * * 1-5 /home/sunc/code/Rebalancer/.venv/bin/python /home/sunc/code/Rebalancer/fake_portfolio/deploy/cron/run_eod_event.py
+# END trading_pipeline fake portfolio EOD

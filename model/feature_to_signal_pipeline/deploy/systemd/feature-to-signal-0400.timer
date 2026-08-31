@@ -1,0 +1,13 @@
+[Unit]
+Description=Start the 04:00 feature-to-signal run
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=feature-to-signal@0400.service
+
+[Install]
+WantedBy=timers.target
+

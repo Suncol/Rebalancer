@@ -1,0 +1,2 @@
+"""Target-position generation utilities."""
+
