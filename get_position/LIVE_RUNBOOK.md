@@ -583,10 +583,18 @@ target_position/intraday/YYYYMMDD/planned_orders_STAGE.csv
 - 日期和阶段必须正确。
 - 持仓、可卖和锁定数量必须是有效整数。
 - target 和 sellable 的持仓数量必须一致。
-- 订单日期和订单阶段必须正确。
+- 订单 symbol 必须合法且唯一，side 只能是 `BUY` 或 `SELL`。
+- `order_number` 必须是有限、正整数，并重新执行完整的板块交易单位校验：数量步长、普通 A 股
+  最小订单和科创板最小订单均必须满足当前 `trading_units` 配置。
+- 从上一已发布规划阶段的 target/sellable 应用锁定 orders 后，必须精确得到锁定 target；卖单不得
+  超过该阶段起始可卖数量。
+- 按 T+1 规则从上一已发布 sellable 推导的结果必须精确等于锁定 sellable，包括
+  `holding_number`、`sellable_number` 和由二者确定的 `locked_number`。
 
-因此，格式损坏或持仓不自洽仍会失败，但不存在额外的防篡改身份检查。生产环境应通过目录权限
-和调度账户管理这些内部文件，因为代码不会替代操作系统访问控制。
+任一内容校验失败都会在写 public target/sellable/orders/audit 和提交 state 之前停止；程序不会
+四舍五入、修补或覆盖非法的内部规划文件。格式损坏、非法交易单位或三件套转换不自洽都会失败，
+但仍不存在额外的防篡改身份检查。生产环境应通过目录权限和调度账户管理这些内部文件，因为代码
+不会替代操作系统访问控制。
 
 ## 10. 重跑、并发和故障处理
 

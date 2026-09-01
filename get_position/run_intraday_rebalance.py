@@ -15,6 +15,7 @@ import pandas as pd
 if __package__:
     from .configuration import DEFAULT_CONFIG_PATH, load_config, resolve_path
     from .generate_initial_position import (
+        SYMBOL_PATTERN,
         _atomic_csv,
         _atomic_json,
         _parse_date,
@@ -26,6 +27,7 @@ if __package__:
     from .intraday_rebalance import (
         IntradayRules,
         ORDER_COLUMNS,
+        apply_t_plus_one,
         build_intraday_rules,
         load_target_position,
         opening_state_from_target,
@@ -51,6 +53,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from get_position.configuration import DEFAULT_CONFIG_PATH, load_config, resolve_path
     from get_position.generate_initial_position import (
+        SYMBOL_PATTERN,
         _atomic_csv,
         _atomic_json,
         _parse_date,
@@ -62,6 +65,7 @@ else:
     from get_position.intraday_rebalance import (
         IntradayRules,
         ORDER_COLUMNS,
+        apply_t_plus_one,
         build_intraday_rules,
         load_target_position,
         opening_state_from_target,
@@ -691,20 +695,13 @@ def _load_ranked_signal(
     return signal_path, ranked, signal_stats, signal_identity_after
 
 
-def _load_stage_opening(
+def _load_stage_sellable(
     *,
-    target_path: Path,
+    target: pd.DataFrame,
     sellable_path: Path,
     expected_date: pd.Timestamp,
     expected_stage: str,
-    rules: IntradayRules,
 ) -> pd.DataFrame:
-    target = load_target_position(
-        target_path,
-        lot_size=rules.lot_size,
-        trading_units=rules.trading_units,
-        expected_date=expected_date,
-    )
     if not sellable_path.is_file():
         raise FileNotFoundError("sellable position does not exist: %s" % sellable_path)
     frame = pd.read_csv(
@@ -722,7 +719,7 @@ def _load_stage_opening(
     missing = required.difference(frame.columns)
     if missing:
         raise ValueError("sellable position is missing columns: %s" % sorted(missing))
-    frame = frame[list(required)].copy()
+    frame = frame.copy()
     frame["symbol"] = frame["symbol"].astype("string").str.strip().str.upper()
     if frame["symbol"].duplicated().any():
         raise ValueError("sellable position contains duplicate symbols")
@@ -753,7 +750,192 @@ def _load_stage_opening(
     )
     if target_holdings != sellable_holdings:
         raise ValueError("target and sellable holding_number do not reconcile")
-    return frame[["symbol", "holding_number", "sellable_number"]].copy()
+    return frame
+
+
+def _load_stage_opening(
+    *,
+    target_path: Path,
+    sellable_path: Path,
+    expected_date: pd.Timestamp,
+    expected_stage: str,
+    rules: IntradayRules,
+) -> pd.DataFrame:
+    target = load_target_position(
+        target_path,
+        lot_size=rules.lot_size,
+        trading_units=rules.trading_units,
+        expected_date=expected_date,
+    )
+    sellable = _load_stage_sellable(
+        target=target,
+        sellable_path=sellable_path,
+        expected_date=expected_date,
+        expected_stage=expected_stage,
+    )
+    return sellable[["symbol", "holding_number", "sellable_number"]].copy()
+
+
+def _load_locked_orders(
+    *,
+    path: Path,
+    expected_date: pd.Timestamp,
+    expected_stage: str,
+    rules: IntradayRules,
+) -> pd.DataFrame:
+    orders = pd.read_csv(
+        path,
+        dtype={
+            "symbol": "string",
+            "side": "string",
+            "date": "string",
+            "stage": "string",
+        },
+    )
+    missing = set(ORDER_COLUMNS).difference(orders.columns)
+    if missing:
+        raise ValueError(
+            "locked %s orders are missing columns: %s"
+            % (expected_stage, sorted(missing))
+        )
+    orders = orders.copy()
+    symbols = orders["symbol"].astype("string").str.strip().str.upper()
+    invalid_symbols = [
+        str(value)
+        for value in symbols
+        if pd.isna(value) or not SYMBOL_PATTERN.fullmatch(str(value))
+    ]
+    if invalid_symbols:
+        raise ValueError(
+            "locked orders contain invalid symbols: %s"
+            % invalid_symbols[:10]
+        )
+    orders["symbol"] = symbols
+    if orders["symbol"].duplicated().any():
+        duplicates = (
+            orders.loc[
+                orders["symbol"].duplicated(keep=False), "symbol"
+            ]
+            .unique()
+            .tolist()
+        )
+        raise ValueError(
+            "locked orders contain duplicate symbols: %s" % duplicates[:10]
+        )
+
+    sides = orders["side"].astype("string").str.strip().str.upper()
+    if sides.isna().any() or not sides.isin({"BUY", "SELL"}).all():
+        raise ValueError("locked orders side must be BUY or SELL")
+    orders["side"] = sides
+
+    quantities = pd.to_numeric(orders["order_number"], errors="coerce")
+    if quantities.isna().any() or quantities.abs().eq(float("inf")).any():
+        raise ValueError("locked orders order_number must be finite")
+    if not quantities.eq(quantities.round()).all():
+        raise ValueError("locked orders order_number must be integral")
+    try:
+        quantities = quantities.astype("int64")
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ValueError(
+            "locked orders order_number is outside the supported integer range"
+        ) from exc
+    if quantities.le(0).any():
+        raise ValueError("locked orders order_number must be positive")
+    orders["order_number"] = quantities
+
+    invalid_units = [
+        str(row.symbol)
+        for row in orders.itertuples(index=False)
+        if not rules.trading_units.is_valid_order(
+            str(row.symbol), int(row.order_number)
+        )
+    ]
+    if invalid_units:
+        raise ValueError(
+            "locked %s orders violate board trading units: %s"
+            % (expected_stage, invalid_units[:10])
+        )
+
+    if len(orders):
+        if not orders["stage"].astype(str).str.strip().eq(expected_stage).all():
+            raise ValueError("locked orders have the wrong release stage")
+        dates = pd.to_datetime(orders["date"].astype(str), errors="coerce")
+        if dates.isna().any() or not dates.dt.normalize().eq(expected_date).all():
+            raise ValueError("locked orders have the wrong trade date")
+    return orders
+
+
+def _validate_locked_plan_transition(
+    *,
+    before: pd.DataFrame,
+    target: pd.DataFrame,
+    locked_sellable: pd.DataFrame,
+    orders: pd.DataFrame,
+) -> None:
+    before_holdings = (
+        before.set_index("symbol")["holding_number"].astype(int).to_dict()
+    )
+    before_sellable = (
+        before.set_index("symbol")["sellable_number"].astype(int).to_dict()
+    )
+    derived_holdings = dict(before_holdings)
+    for row in orders.itertuples(index=False):
+        symbol = str(row.symbol)
+        quantity = int(row.order_number)
+        current = int(derived_holdings.get(symbol, 0))
+        if str(row.side) == "SELL":
+            if quantity > int(before_sellable.get(symbol, 0)):
+                raise ValueError(
+                    "planned sale exceeds sellable shares: %s" % symbol
+                )
+            remaining = current - quantity
+            if remaining < 0:
+                raise ValueError(
+                    "planned sale exceeds held shares: %s" % symbol
+                )
+            if remaining:
+                derived_holdings[symbol] = remaining
+            else:
+                derived_holdings.pop(symbol, None)
+        else:
+            derived_holdings[symbol] = current + quantity
+
+    target_holdings = (
+        target.set_index("symbol")["holding_number"].astype(int).to_dict()
+    )
+    if derived_holdings != target_holdings:
+        differing_symbols = sorted(
+            symbol
+            for symbol in set(derived_holdings).union(target_holdings)
+            if derived_holdings.get(symbol, 0) != target_holdings.get(symbol, 0)
+        )
+        raise ValueError(
+            "locked orders do not reconcile with locked target; differing "
+            "symbols: %s" % differing_symbols[:10]
+        )
+
+    derived_sellable = apply_t_plus_one(
+        before,
+        target[["symbol", "holding_number"]],
+    )
+    derived_sellable_map = {
+        str(row.symbol): (int(row.holding_number), int(row.sellable_number))
+        for row in derived_sellable.itertuples(index=False)
+    }
+    locked_sellable_map = {
+        str(row.symbol): (int(row.holding_number), int(row.sellable_number))
+        for row in locked_sellable.itertuples(index=False)
+    }
+    if derived_sellable_map != locked_sellable_map:
+        differing_symbols = sorted(
+            symbol
+            for symbol in set(derived_sellable_map).union(locked_sellable_map)
+            if derived_sellable_map.get(symbol) != locked_sellable_map.get(symbol)
+        )
+        raise ValueError(
+            "locked sellable does not reconcile with T+1; differing symbols: %s"
+            % differing_symbols[:10]
+        )
 
 
 def _ensure_new_stage(path: Path, stage: str) -> None:
@@ -1512,33 +1694,34 @@ def _run_release_stage(
         trading_units=rules.trading_units,
         expected_date=trade_date,
     )
-    _load_stage_opening(
-        target_path=paths["planned_target_%s" % release_stage],
+    sellable = _load_stage_sellable(
+        target=target,
         sellable_path=paths["planned_sellable_%s" % release_stage],
+        expected_date=trade_date,
+        expected_stage=release_stage,
+    )
+    locked_sellable = sellable[
+        ["symbol", "holding_number", "sellable_number"]
+    ].copy()
+    before = _load_stage_opening(
+        target_path=paths["target_%s" % planning_stage],
+        sellable_path=paths["sellable_%s" % planning_stage],
+        expected_date=trade_date,
+        expected_stage=planning_stage,
+        rules=rules,
+    )
+    orders = _load_locked_orders(
+        path=paths["planned_orders_%s" % release_stage],
         expected_date=trade_date,
         expected_stage=release_stage,
         rules=rules,
     )
-    sellable = pd.read_csv(
-        paths["planned_sellable_%s" % release_stage],
-        dtype={"symbol": "string", "date": "string", "stage": "string"},
+    _validate_locked_plan_transition(
+        before=before,
+        target=target,
+        locked_sellable=locked_sellable,
+        orders=orders,
     )
-    orders = pd.read_csv(
-        paths["planned_orders_%s" % release_stage],
-        dtype={"symbol": "string", "date": "string", "stage": "string"},
-    )
-    missing_order_columns = set(ORDER_COLUMNS).difference(orders.columns)
-    if missing_order_columns:
-        raise ValueError(
-            "locked %s orders are missing columns: %s"
-            % (release_stage, sorted(missing_order_columns))
-        )
-    if len(orders):
-        if not orders["stage"].astype(str).str.strip().eq(release_stage).all():
-            raise ValueError("locked orders have the wrong release stage")
-        dates = pd.to_datetime(orders["date"].astype(str), errors="coerce")
-        if dates.isna().any() or not dates.dt.normalize().eq(trade_date).all():
-            raise ValueError("locked orders have the wrong trade date")
     phase1_audit = _read_json(paths["audit_%s" % planning_stage])
     audit = {
         **phase1_audit,

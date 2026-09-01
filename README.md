@@ -182,8 +182,9 @@ uv run rebalancer-serve
 - 所有会写交易产物的 Prefect task 都是 `retries=0` 且禁用 result cache。
 - 已完整提交的 stage 是幂等 no-op；partial artifact 会停止并要求人工核对。
 - Prefect 不会删除 target、orders、audit 或 state 来“恢复”。
-- `1035`/`1405` 继续只做 schema、日期、阶段、整数数量和 target/sellable 一致性校验；不会新增
-  内部计划文件 hash/mtime 比较。
+- `1035`/`1405` 会重新校验订单 symbol/side、有限正整数数量和板块交易单位，并验证“上一阶段
+  target/sellable + 锁定 orders = 锁定 target/sellable（含 T+1）”；失败时不发布、不推进 state，
+  但不会比较内部计划文件的 hash、size、mtime 或保存时身份，也不会在发布时重新优化。
 - 自动事件绑定 Prefect 的原 scheduled-start 日期，跨日排队任务直接标记 stale；各 portfolio event
   只允许在对应订单窗口结束前自动追赶。超过窗口的恢复必须走人工入口并先核对真实执行状态。
 - warning 不自动改写为失败，但必须在 Prefect 日志和 stage audit 中保留。
