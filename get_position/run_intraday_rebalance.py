@@ -178,6 +178,7 @@ def _intraday_config(config: Dict[str, object]) -> Dict[str, object]:
         "price_mode",
         "price_cutoffs",
         "price_time_slices",
+        "tradability",
         "timing_signal_root",
         "timing_state_root",
         "timing_audit_root",
@@ -304,6 +305,55 @@ def _intraday_config(config: Dict[str, object]) -> Dict[str, object]:
             raise ValueError(
                 "config.intraday.price_time_slices.%s ordering grace extends "
                 "past the end of day" % stage
+            )
+    tradability = section["tradability"]
+    if not isinstance(tradability, dict):
+        raise ValueError("config.intraday.tradability must be an object")
+    expected_tradability = {
+        "missing_data_policy": "skip_constraint",
+        "halt_policy": "freeze_both_sides",
+        "limit_up_policy": "freeze_both_sides",
+        "limit_down_policy": "block_buy_allow_normal_sell",
+    }
+    required_tradability = {
+        "enabled",
+        "max_observation_age_seconds",
+        *expected_tradability.keys(),
+    }
+    missing_tradability = required_tradability.difference(tradability)
+    if missing_tradability:
+        raise ValueError(
+            "config.intraday.tradability is missing keys: %s"
+            % sorted(missing_tradability)
+        )
+    if not isinstance(tradability["enabled"], bool):
+        raise ValueError("config.intraday.tradability.enabled must be boolean")
+    age = tradability["max_observation_age_seconds"]
+    if isinstance(age, bool):
+        raise ValueError(
+            "config.intraday.tradability.max_observation_age_seconds must be "
+            "a positive integer"
+        )
+    try:
+        parsed_age = Decimal(str(age))
+    except (InvalidOperation, ValueError) as exc:
+        raise ValueError(
+            "config.intraday.tradability.max_observation_age_seconds must be "
+            "a positive integer"
+        ) from exc
+    if (
+        not parsed_age.is_finite()
+        or parsed_age <= 0
+        or parsed_age != parsed_age.to_integral_value()
+    ):
+        raise ValueError(
+            "config.intraday.tradability.max_observation_age_seconds must be "
+            "a positive integer"
+        )
+    for key, expected in expected_tradability.items():
+        if tradability[key] != expected:
+            raise ValueError(
+                "config.intraday.tradability.%s must be %s" % (key, expected)
             )
     stage_template = str(section["stage_filename_template"])
     for field in ("{trade_date}", "{window}"):
@@ -507,6 +557,79 @@ def _morning_plan_contract(
             "default_minimum_shares": policy.default_minimum_shares,
             "star_market_minimum_shares": policy.star_market_minimum_shares,
             "star_market_prefixes": list(policy.star_market_prefixes),
+        },
+    }
+
+
+def _tradability_contract(
+    *, config: Dict[str, object], intraday: Dict[str, object]
+) -> Dict[str, object]:
+    current = config["price"]["current"]
+    shanghai = current["shanghai"]
+    shenzhen = current["shenzhen"]
+    shanghai_state = shanghai["tradability"]
+    shenzhen_state = shenzhen["tradability"]
+    static_limits = shanghai_state["static_limits"]
+    policy = intraday["tradability"]
+    return {
+        "policy": {
+            "enabled": bool(policy["enabled"]),
+            "max_observation_age_seconds": int(
+                policy["max_observation_age_seconds"]
+            ),
+            "missing_data_policy": str(policy["missing_data_policy"]),
+            "halt_policy": str(policy["halt_policy"]),
+            "limit_up_policy": str(policy["limit_up_policy"]),
+            "limit_down_policy": str(policy["limit_down_policy"]),
+        },
+        "backup_root": str(resolve_path(current["backup_root"]).resolve()),
+        "dynamic": {
+            "shanghai": {
+                "message": "4.4",
+                "filename": str(shanghai["filename"]),
+                "security_column": str(shanghai["security_column"]),
+                "price_column": str(shanghai["price_column"]),
+                "time_column": str(shanghai["time_column"]),
+                "sequence_column": str(shanghai["sequence_column"]),
+                "filters": dict(shanghai["filters"]),
+                "status_column": str(shanghai_state["status_column"]),
+                "local_time_column": str(
+                    shanghai_state["local_time_column"]
+                ),
+            },
+            "shenzhen": {
+                "message": "6.28",
+                "filename": str(shenzhen["filename"]),
+                "security_column": str(shenzhen["security_column"]),
+                "price_column": str(shenzhen["price_column"]),
+                "time_column": str(shenzhen["time_column"]),
+                "sequence_column": str(shenzhen["sequence_column"]),
+                "filters": dict(shenzhen["filters"]),
+                "status_column": str(shenzhen_state["status_column"]),
+                "local_time_column": str(
+                    shenzhen_state["local_time_column"]
+                ),
+                "high_limit_column": str(
+                    shenzhen_state["high_limit_column"]
+                ),
+                "low_limit_column": str(
+                    shenzhen_state["low_limit_column"]
+                ),
+            },
+        },
+        "shanghai_static_limits": {
+            "message": "4.23",
+            "filename": str(static_limits["filename"]),
+            "encoding": str(static_limits["encoding"]),
+            "security_column": str(static_limits["security_column"]),
+            "time_column": str(static_limits["time_column"]),
+            "sequence_column": str(static_limits["sequence_column"]),
+            "high_limit_column": str(static_limits["high_limit_column"]),
+            "low_limit_column": str(static_limits["low_limit_column"]),
+            "filters": {
+                str(column): [str(item) for item in allowed]
+                for column, allowed in static_limits["filters"].items()
+            },
         },
     }
 
@@ -1106,6 +1229,7 @@ def _run_0930(
         business_time_cutoff=str(intraday["price_cutoffs"]["0930"]),
     )
     prices = loaded.pop("prices")
+    loaded.pop("tradability_table")
     market = prepare_market_table(ranked, industry, prices, opening["symbol"])
     account_nominal_value_peak = config["portfolio"][
         "account_nominal_value_peak"
@@ -1216,7 +1340,7 @@ def _run_0930(
         paths=paths,
     )
     state = {
-        "version": 3,
+        "version": 4,
         "trade_date": trade_date.strftime("%Y%m%d"),
         "completed_stages": ["0930"],
         "latest_stage": "0930",
@@ -1224,6 +1348,10 @@ def _run_0930(
         "stock_signal": signal_identity,
         "previous_timing": previous_timing_payload,
         "opening_restore": opening_restore_state,
+        "tradability_contract": _tradability_contract(
+            config=config,
+            intraday=intraday,
+        ),
         "maximum_portfolio_exposure": plan.metrics[
             "maximum_portfolio_exposure"
         ],
@@ -1257,6 +1385,7 @@ def _load_market(
     symbols: pd.Series,
     business_time_cutoff: str,
     price_time_slice: Optional[Dict[str, object]] = None,
+    apply_tradability: bool = False,
 ) -> Tuple[pd.DataFrame, pd.Timestamp, Path, Dict[str, object]]:
     paths_config = config["paths"]
     industry_config = config["industry"]
@@ -1295,11 +1424,14 @@ def _load_market(
         market_path, reference_column
     ).load_prices(symbols, market_date)
     price_mode = str(_arg(args, "price_mode") or intraday["price_mode"])
-    if price_mode == "reference_close":
-        selected = reference
-    elif price_mode == "current":
-        current_config = price_config["current"]
-        provider = MdlBackupPriceProvider(
+    tradability_policy = intraday["tradability"]
+    tradability_enabled = bool(
+        apply_tradability and tradability_policy["enabled"]
+    )
+    current_config = price_config["current"]
+
+    def mdl_provider(*, strict_dynamic_files: bool) -> MdlBackupPriceProvider:
+        return MdlBackupPriceProvider(
             backup_root=resolve_path(current_config["backup_root"]),
             shanghai=current_config["shanghai"],
             shenzhen=current_config["shenzhen"],
@@ -1307,12 +1439,47 @@ def _load_market(
             encoding=str(current_config["encoding"]),
             business_time_cutoff=business_time_cutoff,
             time_slice=price_time_slice,
+            tradability=(tradability_policy if tradability_enabled else None),
+            strict_dynamic_files=strict_dynamic_files,
         )
+
+    tradability = None
+    tradability_metadata: Dict[str, object] = {
+        "enabled": False,
+        "warnings": [],
+    }
+    if price_mode == "reference_close":
+        selected = reference
+        if tradability_enabled:
+            state_result = mdl_provider(strict_dynamic_files=False).load_prices(
+                symbols, trade_date
+            )
+            tradability = state_result.tradability
+            tradability_metadata = dict(
+                state_result.metadata.get("tradability", {})
+            )
+            tradability_metadata["market_data"] = {
+                "provider": state_result.metadata.get("provider"),
+                "backup_day_root": state_result.metadata.get("backup_day_root"),
+                "business_time_cutoff": state_result.metadata.get(
+                    "business_time_cutoff"
+                ),
+                "read_strategy": state_result.metadata.get("read_strategy"),
+                "time_slice": state_result.metadata.get("time_slice"),
+                "sources": state_result.metadata.get("sources", {}),
+            }
+            tradability_metadata["price_selection"] = "reference_close"
+    elif price_mode == "current":
+        provider = mdl_provider(strict_dynamic_files=True)
         current = provider.load_prices(symbols, trade_date)
         selected = apply_reference_fallback(
             current,
             reference,
             bool(current_config["fallback_to_reference_close"]),
+        )
+        tradability = selected.tradability
+        tradability_metadata = dict(
+            selected.metadata.get("tradability", tradability_metadata)
         )
     else:
         raise ValueError("intraday rebalance does not support price mode: %s" % price_mode)
@@ -1326,6 +1493,8 @@ def _load_market(
             else None
         ),
         "price": selected.metadata,
+        "tradability": tradability_metadata,
+        "tradability_table": tradability,
         "prices": prices,
     }
 
@@ -1349,6 +1518,22 @@ def _run_planning_stage(
         raise ValueError(
             "%s requires exactly the completed stages %s"
             % (planning_stage, expected_completed)
+        )
+    if state.get("version") != 4:
+        raise ValueError(
+            "%s requires a fresh version 4 intraday state committed at 0930; "
+            "do not migrate an in-progress earlier-version trading day"
+            % planning_stage
+        )
+    committed_tradability_contract = state.get("tradability_contract")
+    current_tradability_contract = _tradability_contract(
+        config=config,
+        intraday=intraday,
+    )
+    if committed_tradability_contract != current_tradability_contract:
+        raise ValueError(
+            "tradability policy or MDL source contract changed after 0930; do "
+            "not continue the intraday chain with different market-state rules"
         )
     rounds = state.setdefault("rounds", {})
     if not isinstance(rounds, dict):
@@ -1403,9 +1588,17 @@ def _run_planning_stage(
         symbols=requested_symbols,
         business_time_cutoff=str(intraday["price_cutoffs"][planning_stage]),
         price_time_slice=intraday["price_time_slices"].get(planning_stage),
+        apply_tradability=True,
     )
     prices = loaded.pop("prices")
-    market = prepare_market_table(ranked, industry, prices, opening["symbol"])
+    tradability = loaded.pop("tradability_table")
+    market = prepare_market_table(
+        ranked,
+        industry,
+        prices,
+        opening["symbol"],
+        tradability=tradability,
+    )
     exposure_change_fraction = intraday[
         round_spec.exposure_change_fraction_config_key
     ]
@@ -1414,11 +1607,6 @@ def _run_planning_stage(
     ]
     exposure_scale = config["portfolio"]["timing_exposure_scale"]
     if round_spec == MORNING_ROUND:
-        if state.get("version") != 3:
-            raise ValueError(
-                "0936 requires a version 3 intraday state committed by the capped "
-                "0930 opening restore"
-            )
         opening_restore = state.get("opening_restore")
         if not isinstance(opening_restore, dict):
             raise ValueError("intraday state has no committed 0930 opening restore")
@@ -1444,6 +1632,13 @@ def _run_planning_stage(
         phase1_stage=planning_stage,
         phase2_stage=release_stage,
     )
+    tradability_warnings = [
+        str(item)
+        for item in loaded.get("tradability", {}).get("warnings", [])
+    ]
+    all_warnings = list(
+        dict.fromkeys([*tradability_warnings, *plan.warnings])
+    )
 
     phase1_target = target_output(
         plan.phase1, market, trade_date, rules.capital_cents
@@ -1461,7 +1656,7 @@ def _run_planning_stage(
     phase2_orders = order_output(plan.phase2_orders, trade_date, release_stage)
 
     audit: Dict[str, object] = {
-        "run_status": "ok_with_warnings" if plan.warnings else "ok",
+        "run_status": "ok_with_warnings" if all_warnings else "ok",
         "stage": planning_stage,
         "trade_date": date_text,
         "round": round_spec.name,
@@ -1482,6 +1677,13 @@ def _run_planning_stage(
             "target_value_tolerance_then_signal_objective": True,
             "excluded_holdings_may_remain_after_turnover_cap": True,
             "inherited_security_cap_excess_may_remain_without_additional_buy": True,
+            "tradability_selected_at_planning_and_locked_for_release": True,
+            "halted_and_limit_up_holdings_are_frozen_both_phases": True,
+            "limit_down_blocks_buy_but_allows_normal_optimizer_sell": True,
+            "limit_down_does_not_force_liquidation": True,
+            "sellable_number_remains_statutory_t_plus_one_only": True,
+            "market_state_missing_or_stale_skips_only_that_constraint": True,
+            "broker_execution_or_fill_confirmation_connected": False,
         },
         "parameters": {
             "capital": rules.capital_cents / 100.0,
@@ -1513,6 +1715,7 @@ def _run_planning_stage(
         "metrics": plan.metrics,
         "filters": signal_stats,
         "timing": _timing_audit_payload(timing),
+        "tradability": loaded.get("tradability", {}),
         "theoretical_target_exposure": plan.metrics[
             "theoretical_target_exposure"
         ],
@@ -1589,9 +1792,9 @@ def _run_planning_stage(
                 paths["planned_orders_%s" % release_stage].resolve()
             ),
         },
-        "warnings": plan.warnings,
+        "warnings": all_warnings,
     }
-    for warning in plan.warnings:
+    for warning in all_warnings:
         warnings.warn(warning, RuntimeWarning)
     for planned_path in (
         paths["planned_target_%s" % release_stage],
@@ -1639,6 +1842,8 @@ def _run_planning_stage(
         "planned_target": str(
             paths["planned_target_%s" % release_stage].resolve()
         ),
+        "tradability": loaded.get("tradability", {}),
+        "warnings": all_warnings,
     }
     state.update(
         {
@@ -1646,7 +1851,7 @@ def _run_planning_stage(
                 STAGES[: STAGES.index(planning_stage) + 1]
             ),
             "latest_stage": planning_stage,
-            "warnings": plan.warnings,
+            "warnings": all_warnings,
         }
     )
     if round_spec == AFTERNOON_ROUND:

@@ -25,6 +25,7 @@ _DAY_MILLISECONDS = 24 * 60 * 60 * 1000
 class PriceLoadResult:
     prices: pd.DataFrame
     metadata: Dict[str, object]
+    tradability: Optional[pd.DataFrame] = None
 
 
 class PriceProvider(ABC):
@@ -111,6 +112,7 @@ class MdlExchangeSpec:
     time_column: str
     sequence_column: str
     filters: Mapping[str, object]
+    tradability: Mapping[str, object]
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,10 @@ class _SlicedPriceObservation:
     time_milliseconds: int
     sequence: Decimal
     row_offset: int
+    raw_status: Optional[str] = None
+    local_time: Optional[str] = None
+    high_limit_price: Optional[str] = None
+    low_limit_price: Optional[str] = None
 
     @property
     def ordering_key(self) -> tuple[int, Decimal, int]:
@@ -256,10 +262,13 @@ class MdlBackupPriceProvider(PriceProvider):
         encoding: str = "utf-8",
         business_time_cutoff: Optional[str] = None,
         time_slice: Optional[Mapping[str, object]] = None,
+        tradability: Optional[Mapping[str, object]] = None,
+        strict_dynamic_files: bool = True,
     ) -> None:
         self.backup_root = Path(backup_root)
         self.chunk_rows = int(chunk_rows)
         self.encoding = str(encoding)
+        self.strict_dynamic_files = bool(strict_dynamic_files)
         self.business_time_cutoff = (
             str(business_time_cutoff).strip()
             if business_time_cutoff is not None
@@ -302,6 +311,25 @@ class MdlBackupPriceProvider(PriceProvider):
                 raise ValueError("MDL time_slice ordering grace extends past day end")
         if self.chunk_rows <= 0:
             raise ValueError("MDL chunk_rows must be positive")
+        self.tradability_policy = dict(tradability or {})
+        self.tradability_enabled = bool(
+            self.tradability_policy.get("enabled", False)
+        )
+        self.max_observation_age_seconds = int(
+            self.tradability_policy.get("max_observation_age_seconds", 300)
+        )
+        if self.tradability_enabled and self._cutoff_milliseconds is None:
+            if self.business_time_cutoff is None:
+                raise ValueError(
+                    "MDL business_time_cutoff is required for tradability"
+                )
+            self._cutoff_milliseconds = parse_business_time(
+                self.business_time_cutoff
+            )
+        if self.tradability_enabled and self.max_observation_age_seconds <= 0:
+            raise ValueError(
+                "tradability max_observation_age_seconds must be positive"
+            )
         self.specs = (
             self._spec(".SH", "4.4", shanghai),
             self._spec(".SZ", "6.28", shenzhen),
@@ -320,7 +348,31 @@ class MdlBackupPriceProvider(PriceProvider):
             time_column=str(config["time_column"]),
             sequence_column=str(config["sequence_column"]),
             filters=dict(config.get("filters", {})),
+            tradability=dict(config.get("tradability", {})),
         )
+
+    @staticmethod
+    def _optional_tradability_columns(spec: MdlExchangeSpec) -> set[str]:
+        if not spec.tradability:
+            return set()
+        return {
+            str(spec.tradability[key])
+            for key in (
+                "status_column",
+                "local_time_column",
+                "high_limit_column",
+                "low_limit_column",
+            )
+            if spec.tradability.get(key)
+        }
+
+    @staticmethod
+    def _optional_value(
+        fields: list[str], indexes: Mapping[str, int], column: object
+    ) -> Optional[str]:
+        if not column or str(column) not in indexes:
+            return None
+        return fields[indexes[str(column)]].strip()
 
     def _scan_slice_phase(
         self,
@@ -412,6 +464,18 @@ class MdlBackupPriceProvider(PriceProvider):
                 time_milliseconds=row_time,
                 sequence=sequence,
                 row_offset=row_start,
+                raw_status=self._optional_value(
+                    fields, indexes, spec.tradability.get("status_column")
+                ),
+                local_time=self._optional_value(
+                    fields, indexes, spec.tradability.get("local_time_column")
+                ),
+                high_limit_price=self._optional_value(
+                    fields, indexes, spec.tradability.get("high_limit_column")
+                ),
+                low_limit_price=self._optional_value(
+                    fields, indexes, spec.tradability.get("low_limit_column")
+                ),
             )
             previous = latest.get(code)
             if previous is None or observation.ordering_key > previous.ordering_key:
@@ -454,7 +518,7 @@ class MdlBackupPriceProvider(PriceProvider):
         codes: set[str],
         price_date: pd.Timestamp,
         spec: MdlExchangeSpec,
-    ) -> tuple[pd.DataFrame, Dict[str, object]]:
+    ) -> tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
         if self.time_slice is None or self._cutoff_milliseconds is None:
             raise RuntimeError("MDL sliced load requires cutoff and time_slice")
         if not path.is_file():
@@ -502,7 +566,12 @@ class MdlBackupPriceProvider(PriceProvider):
                 raise ValueError(
                     "MDL time column must be first for sliced reading: %s" % path
                 )
-            indexes = {column: header.index(column) for column in required}
+            optional_columns = self._optional_tradability_columns(spec)
+            available_optional = optional_columns.intersection(header)
+            indexes = {
+                column: header.index(column)
+                for column in required.union(available_optional)
+            }
             primary = self._scan_slice_phase(
                 handle=handle,
                 path=path,
@@ -558,6 +627,33 @@ class MdlBackupPriceProvider(PriceProvider):
         )
         if len(prices):
             prices["price"] = pd.to_numeric(prices["price"], errors="coerce")
+        observations = pd.DataFrame.from_records(
+            [
+                {
+                    "symbol": observation.code + spec.suffix,
+                    "update_time": observation.update_time,
+                    "local_time": observation.local_time,
+                    "source_sequence": str(observation.sequence),
+                    "raw_trading_status": observation.raw_status,
+                    "raw_last_price": observation.price,
+                    "raw_high_limit_price": observation.high_limit_price,
+                    "raw_low_limit_price": observation.low_limit_price,
+                }
+                for observation in sorted(
+                    latest.values(), key=lambda item: item.code
+                )
+            ],
+            columns=[
+                "symbol",
+                "update_time",
+                "local_time",
+                "source_sequence",
+                "raw_trading_status",
+                "raw_last_price",
+                "raw_high_limit_price",
+                "raw_low_limit_price",
+            ],
+        )
 
         phase_metadata = {"recent": primary.metadata}
         phases = [primary.metadata]
@@ -617,10 +713,13 @@ class MdlBackupPriceProvider(PriceProvider):
                 or state_before["mtime_ns"] != state_after["mtime_ns"]
             ),
             "filters": dict(spec.filters),
+            "tradability_optional_columns_missing": sorted(
+                self._optional_tradability_columns(spec).difference(header)
+            ),
             "business_time_cutoff": self.business_time_cutoff,
             "phases": phase_metadata,
         }
-        return prices, metadata
+        return prices, observations, metadata
 
     def _load_exchange(
         self,
@@ -628,19 +727,32 @@ class MdlBackupPriceProvider(PriceProvider):
         codes: set[str],
         price_date: pd.Timestamp,
         spec: MdlExchangeSpec,
-    ) -> tuple[pd.DataFrame, Dict[str, object]]:
+    ) -> tuple[pd.DataFrame, pd.DataFrame, Dict[str, object]]:
         if not path.is_file():
             raise FileNotFoundError("MDL snapshot file does not exist: %s" % path)
         state_before = _path_state(path)
-        usecols = {
+        with path.open("r", encoding=self.encoding, newline="") as handle:
+            try:
+                header = next(csv.reader(handle))
+            except (StopIteration, csv.Error, UnicodeDecodeError) as exc:
+                raise ValueError("invalid MDL header: %s" % path) from exc
+        required = {
             spec.security_column,
             spec.price_column,
             spec.time_column,
             spec.sequence_column,
             *spec.filters.keys(),
         }
-        dtype = {spec.security_column: "string"}
-        dtype.update({column: "string" for column in spec.filters})
+        missing_columns = required.difference(header)
+        if missing_columns:
+            raise ValueError(
+                "MDL snapshot file is missing columns %s: %s"
+                % (sorted(missing_columns), path)
+            )
+        optional_columns = self._optional_tradability_columns(spec)
+        available_optional = optional_columns.intersection(header)
+        usecols = required.union(available_optional)
+        dtype = {column: "string" for column in usecols}
         latest = pd.DataFrame()
         rows_read = 0
         matched_rows = 0
@@ -708,6 +820,53 @@ class MdlBackupPriceProvider(PriceProvider):
             prices = pd.DataFrame(
                 columns=["symbol", "price", "price_timestamp", "price_source"]
             )
+        observation_records = []
+        for row in latest.itertuples(index=False):
+            values = row._asdict()
+
+            def optional(column: object) -> Optional[str]:
+                if not column or str(column) not in values:
+                    return None
+                value = values[str(column)]
+                return None if pd.isna(value) else str(value).strip()
+
+            observation_records.append(
+                {
+                    "symbol": str(values[spec.security_column]) + spec.suffix,
+                    "update_time": str(values[spec.time_column]).strip(),
+                    "local_time": optional(
+                        spec.tradability.get("local_time_column")
+                    ),
+                    "source_sequence": str(
+                        values[spec.sequence_column]
+                    ).strip(),
+                    "raw_trading_status": optional(
+                        spec.tradability.get("status_column")
+                    ),
+                    "raw_last_price": str(
+                        values[spec.price_column]
+                    ).strip(),
+                    "raw_high_limit_price": optional(
+                        spec.tradability.get("high_limit_column")
+                    ),
+                    "raw_low_limit_price": optional(
+                        spec.tradability.get("low_limit_column")
+                    ),
+                }
+            )
+        observations = pd.DataFrame.from_records(
+            observation_records,
+            columns=[
+                "symbol",
+                "update_time",
+                "local_time",
+                "source_sequence",
+                "raw_trading_status",
+                "raw_last_price",
+                "raw_high_limit_price",
+                "raw_low_limit_price",
+            ],
+        )
         metadata = {
             "message": spec.message,
             "read_strategy": "full_csv_chunks",
@@ -724,9 +883,414 @@ class MdlBackupPriceProvider(PriceProvider):
                 or state_before["mtime_ns"] != state_after["mtime_ns"]
             ),
             "filters": dict(spec.filters),
+            "tradability_optional_columns_missing": sorted(
+                optional_columns.difference(header)
+            ),
             "business_time_cutoff": self.business_time_cutoff,
         }
-        return prices, metadata
+        return prices, observations, metadata
+
+    @staticmethod
+    def _positive_decimal(value: object) -> Optional[Decimal]:
+        if value is None or pd.isna(value):
+            return None
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            parsed = Decimal(text)
+        except InvalidOperation:
+            return None
+        if not parsed.is_finite() or parsed <= 0:
+            return None
+        return parsed
+
+    def _load_static_limits(
+        self,
+        *,
+        day_root: Path,
+        spec: MdlExchangeSpec,
+        codes: set[str],
+    ) -> tuple[Dict[str, tuple[Optional[str], Optional[str]]], Dict[str, object]]:
+        settings = spec.tradability.get("static_limits")
+        if not isinstance(settings, Mapping):
+            return {}, {"status": "not_configured"}
+        path = day_root / str(settings.get("filename", ""))
+        metadata: Dict[str, object] = {
+            "status": "unavailable",
+            "path": str(path.resolve()),
+            "requested_symbols": int(len(codes)),
+        }
+        if not path.is_file():
+            metadata["reason"] = "file_missing"
+            return {}, metadata
+        try:
+            encoding = str(settings.get("encoding", self.encoding))
+            with path.open("r", encoding=encoding, newline="") as handle:
+                header = next(csv.reader(handle))
+            security_column = str(settings["security_column"])
+            high_column = str(settings["high_limit_column"])
+            low_column = str(settings["low_limit_column"])
+            time_column = str(settings["time_column"])
+            sequence_column = str(settings["sequence_column"])
+            filters = settings.get("filters", {})
+            if not isinstance(filters, Mapping):
+                raise ValueError("static limit filters must be an object")
+            required = {
+                security_column,
+                high_column,
+                low_column,
+                time_column,
+                sequence_column,
+                *[str(column) for column in filters],
+            }
+            missing = required.difference(header)
+            if missing:
+                raise ValueError("missing columns: %s" % sorted(missing))
+            latest = pd.DataFrame()
+            rows_read = 0
+            matched_rows = 0
+            for chunk in pd.read_csv(
+                path,
+                usecols=list(required),
+                dtype={column: "string" for column in required},
+                chunksize=self.chunk_rows,
+                encoding=encoding,
+                index_col=False,
+                on_bad_lines="error",
+                low_memory=False,
+            ):
+                rows_read += len(chunk)
+                code = (
+                    chunk[security_column]
+                    .astype("string")
+                    .str.strip()
+                    .str.zfill(6)
+                )
+                keep = code.isin(codes)
+                for column, expected in filters.items():
+                    values = chunk[str(column)].astype("string").str.strip()
+                    allowed = (
+                        [str(item).strip() for item in expected]
+                        if isinstance(expected, list)
+                        else [str(expected).strip()]
+                    )
+                    keep &= values.isin(allowed)
+                matched = chunk.loc[keep].copy()
+                if not len(matched):
+                    continue
+                matched_rows += len(matched)
+                matched[security_column] = code.loc[keep]
+                matched["_business_time"] = (
+                    matched[time_column].astype("string").str.strip()
+                )
+                matched["_source_sequence"] = pd.to_numeric(
+                    matched[sequence_column], errors="coerce"
+                ).fillna(-1)
+                latest = pd.concat([latest, matched], ignore_index=True)
+                latest = latest.sort_values(
+                    [security_column, "_business_time", "_source_sequence"],
+                    kind="mergesort",
+                ).drop_duplicates(security_column, keep="last")
+            result = {
+                str(row[security_column]): (
+                    None if pd.isna(row[high_column]) else str(row[high_column]).strip(),
+                    None if pd.isna(row[low_column]) else str(row[low_column]).strip(),
+                )
+                for _, row in latest.iterrows()
+            }
+            metadata.update(
+                {
+                    "status": "loaded",
+                    "source": _path_state(path),
+                    "rows_read": int(rows_read),
+                    "matched_rows": int(matched_rows),
+                    "returned_symbols": int(len(result)),
+                    "missing_symbols": int(len(codes.difference(result))),
+                    "missing_symbol_sample": sorted(codes.difference(result))[:20],
+                    "filters": {
+                        str(column): list(value) if isinstance(value, list) else value
+                        for column, value in filters.items()
+                    },
+                }
+            )
+            return result, metadata
+        except (
+            KeyError,
+            OSError,
+            UnicodeError,
+            csv.Error,
+            StopIteration,
+            ValueError,
+        ) as exc:
+            metadata["reason"] = "%s: %s" % (type(exc).__name__, exc)
+            return {}, metadata
+
+    def _classify_tradability(
+        self,
+        *,
+        wanted: set[str],
+        observations: pd.DataFrame,
+        static_limits: Mapping[str, tuple[Optional[str], Optional[str]]],
+        price_date: pd.Timestamp,
+    ) -> tuple[pd.DataFrame, Dict[str, object]]:
+        columns = [
+            "symbol",
+            "observation_timestamp",
+            "observation_age_seconds",
+            "update_time",
+            "local_time",
+            "source_sequence",
+            "raw_trading_status",
+            "raw_last_price",
+            "raw_high_limit_price",
+            "raw_low_limit_price",
+            "status_quality",
+            "tradability_state",
+            "tradability_reason",
+            "missing_fields",
+            "buy_allowed",
+            "sell_allowed",
+        ]
+        if not self.tradability_enabled:
+            return pd.DataFrame(columns=columns), {
+                "enabled": False,
+                "warnings": [],
+            }
+        if self._cutoff_milliseconds is None:
+            raise RuntimeError("tradability cutoff was not initialized")
+        by_symbol = (
+            observations.set_index("symbol").to_dict("index")
+            if len(observations)
+            else {}
+        )
+        date_text = pd.Timestamp(price_date).strftime("%Y%m%d")
+        records = []
+        partial_symbols = []
+        restricted_details = []
+        for symbol in sorted(wanted):
+            observation = by_symbol.get(symbol)
+            record: Dict[str, object] = {
+                "symbol": symbol,
+                "observation_timestamp": None,
+                "observation_age_seconds": None,
+                "update_time": None,
+                "local_time": None,
+                "source_sequence": None,
+                "raw_trading_status": None,
+                "raw_last_price": None,
+                "raw_high_limit_price": None,
+                "raw_low_limit_price": None,
+                "status_quality": "MISSING",
+                "tradability_state": "UNKNOWN",
+                "tradability_reason": "dynamic_observation_missing",
+                "missing_fields": [],
+                "buy_allowed": True,
+                "sell_allowed": True,
+            }
+            if not symbol.endswith((".SH", ".SZ")):
+                record["status_quality"] = "UNSUPPORTED"
+                record["tradability_reason"] = "unsupported_exchange"
+                partial_symbols.append(symbol)
+                records.append(record)
+                continue
+            if observation is None:
+                partial_symbols.append(symbol)
+                records.append(record)
+                continue
+            for key in (
+                "update_time",
+                "local_time",
+                "source_sequence",
+                "raw_trading_status",
+                "raw_last_price",
+                "raw_high_limit_price",
+                "raw_low_limit_price",
+            ):
+                value = observation.get(key)
+                record[key] = None if pd.isna(value) else value
+            if symbol.endswith(".SH"):
+                code = symbol.split(".", 1)[0]
+                static_high, static_low = static_limits.get(code, (None, None))
+                record["raw_high_limit_price"] = static_high
+                record["raw_low_limit_price"] = static_low
+            update_time = str(record["update_time"] or "").strip()
+            try:
+                update_milliseconds = parse_business_time(update_time)
+            except ValueError:
+                record["status_quality"] = "INVALID"
+                record["tradability_reason"] = "invalid_observation_time"
+                partial_symbols.append(symbol)
+                records.append(record)
+                continue
+            age_seconds = (
+                self._cutoff_milliseconds - update_milliseconds
+            ) / 1000.0
+            record["observation_timestamp"] = "%s %s" % (
+                date_text,
+                update_time,
+            )
+            record["observation_age_seconds"] = age_seconds
+            if age_seconds < 0:
+                record["status_quality"] = "INVALID"
+                record["tradability_reason"] = "observation_after_cutoff"
+                partial_symbols.append(symbol)
+                records.append(record)
+                continue
+            if age_seconds > self.max_observation_age_seconds:
+                record["status_quality"] = "STALE"
+                record["tradability_reason"] = "observation_stale"
+                partial_symbols.append(symbol)
+                records.append(record)
+                continue
+
+            raw_status = str(record["raw_trading_status"] or "").strip()
+            if symbol.endswith(".SH"):
+                halted = raw_status == "SUSP"
+            else:
+                halted = raw_status == "H0" or (
+                    len(raw_status) >= 2 and raw_status[1] == "1"
+                )
+            last_price = self._positive_decimal(record["raw_last_price"])
+            high_limit = self._positive_decimal(record["raw_high_limit_price"])
+            low_limit = self._positive_decimal(record["raw_low_limit_price"])
+            missing_fields = [
+                name
+                for name, value in (
+                    ("trading_status", raw_status or None),
+                    ("last_price", last_price),
+                    ("high_limit_price", high_limit),
+                    ("low_limit_price", low_limit),
+                )
+                if value is None
+            ]
+            record["missing_fields"] = missing_fields
+            at_limit_up = (
+                last_price is not None
+                and high_limit is not None
+                and last_price == high_limit
+            )
+            at_limit_down = (
+                last_price is not None
+                and low_limit is not None
+                and last_price == low_limit
+            )
+            record["status_quality"] = "FRESH"
+            if halted:
+                record.update(
+                    {
+                        "tradability_state": "HALTED",
+                        "tradability_reason": "dynamic_halt_status",
+                        "buy_allowed": False,
+                        "sell_allowed": False,
+                    }
+                )
+            elif at_limit_up and at_limit_down:
+                record.update(
+                    {
+                        "status_quality": "CONTRADICTORY",
+                        "tradability_state": "CONTRADICTORY",
+                        "tradability_reason": "simultaneous_upper_and_lower_limit",
+                        "buy_allowed": False,
+                        "sell_allowed": False,
+                    }
+                )
+            elif at_limit_up:
+                record.update(
+                    {
+                        "tradability_state": "LIMIT_UP",
+                        "tradability_reason": "last_price_equals_high_limit",
+                        "buy_allowed": False,
+                        "sell_allowed": False,
+                    }
+                )
+            elif at_limit_down:
+                record.update(
+                    {
+                        "tradability_state": "LIMIT_DOWN",
+                        "tradability_reason": "last_price_equals_low_limit",
+                        "buy_allowed": False,
+                        "sell_allowed": True,
+                    }
+                )
+            elif not raw_status or any(
+                value is None for value in (last_price, high_limit, low_limit)
+            ):
+                record["status_quality"] = "PARTIAL"
+                record["tradability_reason"] = "required_state_field_missing"
+            else:
+                record["tradability_state"] = "NORMAL"
+                record["tradability_reason"] = "fresh_normal_state"
+            if missing_fields:
+                if record["status_quality"] == "FRESH":
+                    record["status_quality"] = "PARTIAL"
+                partial_symbols.append(symbol)
+            if not bool(record["buy_allowed"]) or not bool(record["sell_allowed"]):
+                restricted_details.append(
+                    {
+                        "symbol": symbol,
+                        "tradability_state": record["tradability_state"],
+                        "tradability_reason": record["tradability_reason"],
+                        "buy_allowed": bool(record["buy_allowed"]),
+                        "sell_allowed": bool(record["sell_allowed"]),
+                        "observation_timestamp": record["observation_timestamp"],
+                        "observation_age_seconds": age_seconds,
+                        "missing_fields": list(missing_fields),
+                    }
+                )
+            records.append(record)
+        result = pd.DataFrame.from_records(records, columns=columns)
+        counts = (
+            result["tradability_state"].value_counts(dropna=False).to_dict()
+            if len(result)
+            else {}
+        )
+        warnings = []
+        if partial_symbols:
+            warnings.append(
+                "tradability_data_partial: encountered partial/stale market-state "
+                "data for %d symbols; unavailable per-field constraints were "
+                "skipped; sample=%s"
+                % (len(partial_symbols), sorted(partial_symbols)[:20])
+            )
+        contradictory = result.loc[
+            result["tradability_state"].eq("CONTRADICTORY"), "symbol"
+        ].tolist()
+        if contradictory:
+            warnings.append(
+                "tradability_data_contradictory: froze both sides for %d symbols; "
+                "sample=%s" % (len(contradictory), contradictory[:20])
+            )
+        partial_symbol_set = set(partial_symbols)
+        partial_details = [
+            {
+                "symbol": str(record["symbol"]),
+                "status_quality": str(record["status_quality"]),
+                "tradability_reason": str(record["tradability_reason"]),
+                "observation_timestamp": record["observation_timestamp"],
+                "observation_age_seconds": record[
+                    "observation_age_seconds"
+                ],
+                "raw_trading_status": record["raw_trading_status"],
+                "missing_fields": list(record["missing_fields"]),
+            }
+            for record in records
+            if record["symbol"] in partial_symbol_set
+        ]
+        return result, {
+            "enabled": True,
+            "policy": dict(self.tradability_policy),
+            "max_observation_age_seconds": self.max_observation_age_seconds,
+            "requested_symbols": int(len(wanted)),
+            "classified_symbols": int(len(result)),
+            "state_counts": {str(key): int(value) for key, value in counts.items()},
+            "restricted_symbol_count": int(len(restricted_details)),
+            "restricted_symbols": restricted_details,
+            "partial_symbol_count": int(len(partial_symbols)),
+            "partial_symbol_sample": sorted(partial_symbols)[:20],
+            "partial_symbol_details": partial_details[:20],
+            "warnings": warnings,
+        }
 
     def load_prices(
         self, symbols: Iterable[str], price_date: pd.Timestamp
@@ -734,6 +1298,7 @@ class MdlBackupPriceProvider(PriceProvider):
         wanted = {str(symbol).strip().upper() for symbol in symbols}
         day_root = self.backup_root / pd.Timestamp(price_date).strftime("%Y%m%d")
         frames = []
+        observation_frames = []
         sources: Dict[str, object] = {}
         selected = []
         for spec in self.specs:
@@ -753,22 +1318,67 @@ class MdlBackupPriceProvider(PriceProvider):
                 if self.time_slice is not None
                 else self._load_exchange
             )
-            return spec, loader(
-                day_root / spec.filename,
-                codes,
-                price_date,
-                spec,
-            )
+            path = day_root / spec.filename
+            try:
+                result = loader(path, codes, price_date, spec)
+            except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+                if self.strict_dynamic_files:
+                    raise
+                result = (
+                    pd.DataFrame(
+                        columns=[
+                            "symbol",
+                            "price",
+                            "price_timestamp",
+                            "price_source",
+                        ]
+                    ),
+                    pd.DataFrame(
+                        columns=[
+                            "symbol",
+                            "update_time",
+                            "local_time",
+                            "source_sequence",
+                            "raw_trading_status",
+                            "raw_last_price",
+                            "raw_high_limit_price",
+                            "raw_low_limit_price",
+                        ]
+                    ),
+                    {
+                        "message": spec.message,
+                        "status": "unavailable",
+                        "path": str(path.resolve()),
+                        "reason": "%s: %s" % (type(exc).__name__, exc),
+                        "requested_symbols": int(len(codes)),
+                    },
+                )
+            return spec, result
 
         if self.time_slice is not None and len(selected) > 1:
             with ThreadPoolExecutor(max_workers=min(2, len(selected))) as executor:
                 loaded = list(executor.map(load_exchange, selected))
         else:
             loaded = [load_exchange(item) for item in selected]
-        for spec, (frame, metadata) in loaded:
+        static_limits: Dict[str, tuple[Optional[str], Optional[str]]] = {}
+        for spec, (frame, observations, metadata) in loaded:
             if len(frame):
                 frames.append(frame)
+            if len(observations):
+                observation_frames.append(observations)
             sources[spec.message] = metadata
+            if self.tradability_enabled and spec.suffix == ".SH":
+                codes = {
+                    symbol.split(".", 1)[0]
+                    for symbol in wanted
+                    if symbol.endswith(spec.suffix)
+                }
+                static_limits, static_metadata = self._load_static_limits(
+                    day_root=day_root,
+                    spec=spec,
+                    codes=codes,
+                )
+                sources["4.23"] = static_metadata
         prices = (
             pd.concat(frames, ignore_index=True)
             if frames
@@ -783,40 +1393,65 @@ class MdlBackupPriceProvider(PriceProvider):
                 .tolist()
             )
             raise ValueError("duplicate MDL price symbols: %s" % duplicates[:10])
+        observations = (
+            pd.concat(observation_frames, ignore_index=True)
+            if observation_frames
+            else pd.DataFrame(
+                columns=[
+                    "symbol",
+                    "update_time",
+                    "local_time",
+                    "source_sequence",
+                    "raw_trading_status",
+                    "raw_last_price",
+                    "raw_high_limit_price",
+                    "raw_low_limit_price",
+                ]
+            )
+        )
+        tradability, tradability_metadata = self._classify_tradability(
+            wanted=wanted,
+            observations=observations,
+            static_limits=static_limits,
+            price_date=price_date,
+        )
+        metadata = {
+            "provider": "mdl_backup",
+            "price_date": pd.Timestamp(price_date).strftime("%Y%m%d"),
+            "backup_day_root": str(day_root.resolve()),
+            "requested_symbols": int(len(wanted)),
+            "returned_symbols": int(len(prices)),
+            "positive_prices": _positive_price_count(prices),
+            "sources": sources,
+            "business_time_cutoff": self.business_time_cutoff,
+            "read_strategy": (
+                "byte_time_slice"
+                if self.time_slice is not None
+                else "full_csv_chunks"
+            ),
+            "time_slice": (
+                {
+                    "lookback_seconds": self.time_slice.lookback_seconds,
+                    "expanded_lookback_seconds": (
+                        self.time_slice.expanded_lookback_seconds
+                    ),
+                    "ordering_grace_milliseconds": (
+                        self.time_slice.ordering_grace_milliseconds
+                    ),
+                }
+                if self.time_slice is not None
+                else None
+            ),
+            "missing_symbols": int(len(wanted.difference(prices["symbol"]))),
+            "missing_symbol_sample": sorted(
+                wanted.difference(prices["symbol"])
+            )[:20],
+            "tradability": tradability_metadata,
+        }
         return PriceLoadResult(
             prices=prices,
-            metadata={
-                "provider": "mdl_backup",
-                "price_date": pd.Timestamp(price_date).strftime("%Y%m%d"),
-                "backup_day_root": str(day_root.resolve()),
-                "requested_symbols": int(len(wanted)),
-                "returned_symbols": int(len(prices)),
-                "positive_prices": _positive_price_count(prices),
-                "sources": sources,
-                "business_time_cutoff": self.business_time_cutoff,
-                "read_strategy": (
-                    "byte_time_slice"
-                    if self.time_slice is not None
-                    else "full_csv_chunks"
-                ),
-                "time_slice": (
-                    {
-                        "lookback_seconds": self.time_slice.lookback_seconds,
-                        "expanded_lookback_seconds": (
-                            self.time_slice.expanded_lookback_seconds
-                        ),
-                        "ordering_grace_milliseconds": (
-                            self.time_slice.ordering_grace_milliseconds
-                        ),
-                    }
-                    if self.time_slice is not None
-                    else None
-                ),
-                "missing_symbols": int(len(wanted.difference(prices["symbol"]))),
-                "missing_symbol_sample": sorted(
-                    wanted.difference(prices["symbol"])
-                )[:20],
-            },
+            metadata=metadata,
+            tradability=tradability if self.tradability_enabled else None,
         )
 
 
@@ -844,7 +1479,9 @@ def apply_reference_fallback(
         metadata = dict(current.metadata)
         metadata["reference_fallback_enabled"] = False
         metadata["reference_fallback_symbols"] = 0
-        return PriceLoadResult(current_frame, metadata)
+        return PriceLoadResult(
+            current_frame, metadata, tradability=current.tradability
+        )
 
     merged = reference_frame.merge(
         current_frame,
@@ -866,4 +1503,6 @@ def apply_reference_fallback(
     metadata["current_price_symbols"] = int(use_current.sum())
     metadata["reference_fallback_symbols"] = int((~use_current).sum())
     metadata["reference_provider"] = reference.metadata
-    return PriceLoadResult(result[columns], metadata)
+    return PriceLoadResult(
+        result[columns], metadata, tradability=current.tradability
+    )

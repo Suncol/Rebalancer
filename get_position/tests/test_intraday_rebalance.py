@@ -45,6 +45,10 @@ def _market(rows: list[tuple[str, int, int, str]]) -> pd.DataFrame:
             "industry": [row[3] for row in rows],
             "industry_match_count": [1] * count,
             "buy_eligible": [row[2] <= count - 2 for row in rows],
+            "buy_allowed": [True] * count,
+            "sell_allowed": [True] * count,
+            "tradability_state": ["NORMAL"] * count,
+            "tradability_reason": [""] * count,
         }
     )
 
@@ -586,6 +590,156 @@ class IntradayCoreTest(unittest.TestCase):
             ["000001.SZ"],
         )
 
+    def test_limit_up_held_position_is_frozen_without_changing_t_plus_one(self) -> None:
+        market = self._base_market()
+        blocked = market["symbol"].eq("000006.SZ")
+        market.loc[blocked, ["buy_allowed", "sell_allowed"]] = False
+        market.loc[blocked, "tradability_state"] = "LIMIT_UP"
+        market.loc[blocked, "tradability_reason"] = "limit_up"
+        opening = pd.DataFrame(
+            {
+                "symbol": ["000006.SZ"],
+                "holding_number": [5000],
+                "sellable_number": [3000],
+            }
+        )
+
+        plan = plan_intraday_rebalance(
+            opening,
+            market,
+            Decimal("0.02"),
+            self.rules,
+        )
+
+        self.assertEqual(
+            plan.phase1.set_index("symbol").loc["000006.SZ", "holding_number"],
+            5000,
+        )
+        self.assertEqual(
+            plan.final.set_index("symbol").loc["000006.SZ", "holding_number"],
+            5000,
+        )
+        self.assertEqual(len(plan.phase1_orders), 0)
+        self.assertEqual(len(plan.phase2_orders), 0)
+        self.assertEqual(
+            plan.final_sellable.set_index("symbol").loc[
+                "000006.SZ", "sellable_number"
+            ],
+            3000,
+        )
+        self.assertTrue(
+            any("tradability_frozen_holdings" in warning for warning in plan.warnings)
+        )
+
+    def test_frozen_holding_only_relaxes_industry_cap_to_its_unavoidable_floor(self) -> None:
+        market = self._base_market()
+        market.loc[market["symbol"].eq("000001.SZ"), "industry"] = "Chemicals"
+        blocked = market["symbol"].eq("000006.SZ")
+        market.loc[blocked, ["buy_allowed", "sell_allowed"]] = False
+        market.loc[blocked, "tradability_state"] = "HALTED"
+        market.loc[blocked, "tradability_reason"] = "dynamic_halt_status"
+        opening = pd.DataFrame(
+            {
+                "symbol": ["000006.SZ"],
+                "holding_number": [15000],
+                "sellable_number": [15000],
+            }
+        )
+        rules = self._rules(max_industry_weight="0.10")
+
+        plan = plan_intraday_rebalance(
+            opening,
+            market,
+            Decimal("0.20"),
+            rules,
+        )
+
+        final = plan.final.set_index("symbol")["holding_number"].to_dict()
+        self.assertEqual(final["000006.SZ"], 15000)
+        self.assertEqual(final.get("000001.SZ", 0), 0)
+        self.assertLessEqual(
+            sum(
+                quantity
+                for symbol, quantity in final.items()
+                if market.set_index("symbol").loc[symbol, "industry"]
+                == "Chemicals"
+            ),
+            15000,
+        )
+
+    def test_limit_down_held_position_may_sell_but_is_never_bought(self) -> None:
+        market = self._base_market()
+        limited = market["symbol"].eq("000006.SZ")
+        market.loc[limited, "buy_allowed"] = False
+        market.loc[limited, "sell_allowed"] = True
+        market.loc[limited, "tradability_state"] = "LIMIT_DOWN"
+        market.loc[limited, "tradability_reason"] = "limit_down"
+        opening = pd.DataFrame(
+            {
+                "symbol": ["000006.SZ"],
+                "holding_number": [5000],
+                "sellable_number": [5000],
+            }
+        )
+
+        plan = plan_intraday_rebalance(
+            opening,
+            market,
+            Decimal("0.02"),
+            self.rules,
+        )
+
+        final_quantity = int(
+            plan.final.set_index("symbol")["holding_number"].to_dict().get(
+                "000006.SZ", 0
+            )
+        )
+        self.assertLess(final_quantity, 5000)
+        orders = pd.concat(
+            [plan.phase1_orders, plan.phase2_orders], ignore_index=True
+        )
+        selected = orders.loc[orders["symbol"].eq("000006.SZ")]
+        self.assertGreater(len(selected), 0)
+        self.assertEqual(set(selected["side"]), {"SELL"})
+        self.assertTrue(
+            any("limit_down_sell_planned" in warning for warning in plan.warnings)
+        )
+
+    def test_limit_down_position_is_not_forced_to_sell_when_target_keeps_it(self) -> None:
+        market = self._base_market()
+        limited = market["symbol"].eq("000001.SZ")
+        market.loc[limited, "buy_allowed"] = False
+        market.loc[limited, "sell_allowed"] = True
+        market.loc[limited, "tradability_state"] = "LIMIT_DOWN"
+        market.loc[limited, "tradability_reason"] = "limit_down"
+        opening = pd.DataFrame(
+            {
+                "symbol": ["000001.SZ"],
+                "holding_number": [2000],
+                "sellable_number": [2000],
+            }
+        )
+
+        plan = plan_intraday_rebalance(
+            opening,
+            market,
+            Decimal("0.02"),
+            self.rules,
+        )
+
+        self.assertEqual(
+            plan.final.set_index("symbol").loc["000001.SZ", "holding_number"],
+            2000,
+        )
+        self.assertNotIn(
+            "000001.SZ",
+            set(
+                pd.concat([plan.phase1_orders, plan.phase2_orders], ignore_index=True)[
+                    "symbol"
+                ]
+            ),
+        )
+
     def test_star_market_orders_are_at_least_two_hundred_shares(self) -> None:
         market = _market(
             [
@@ -1065,10 +1219,24 @@ class IntradayRunnerTest(unittest.TestCase):
             self.assertEqual(opening_audit["opening_restore"]["unfilled_buy_value"], 10000.0)
             self.assertEqual(opening_audit["previous_timing"]["raw_position"], 1.0)
             self.assertEqual(opening_audit["previous_timing"]["multiplier"], 0.8)
-            self.assertEqual(opening_state["version"], 3)
+            self.assertEqual(opening_state["version"], 4)
+            self.assertIn("tradability_contract", opening_state)
             self.assertNotIn("planning_logic_version", opening_state)
             self.assertEqual(opening_state["opening_restore"]["unfilled_buy_cents"], 1000000)
             self.assertNotIn("deferred_buy_cents", opening_state["opening_restore"])
+
+            config["intraday"]["tradability"][
+                "max_observation_age_seconds"
+            ] = 301
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaisesRegex(
+                ValueError, "tradability policy or MDL source contract changed"
+            ):
+                run(argparse.Namespace(stage="0936", **common))
+            config["intraday"]["tradability"][
+                "max_observation_age_seconds"
+            ] = 300
+            config_path.write_text(json.dumps(config), encoding="utf-8")
 
             config["intraday"]["opening_restore_max_buy_peak_rate"] = 0.05
             config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -1370,7 +1538,7 @@ class IntradayRunnerTest(unittest.TestCase):
         self.assertEqual(
             state["completed_stages"], ["0930", "0936", "1035", "1310", "1405"]
         )
-        self.assertEqual(state["version"], 3)
+        self.assertEqual(state["version"], 4)
         self.assertNotIn("planning_logic_version", state)
         self.assertEqual(
             retry_audit["invocation_status"], "no_op_already_completed"
@@ -1430,6 +1598,214 @@ class IntradayRunnerTest(unittest.TestCase):
             next_target_0930["weight"].sum(),
             next_audit["metrics"]["final_exposure"],
         )
+
+    def test_limit_down_sell_is_locked_at_both_planning_stages_and_released_without_mdl(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output_root = root / "target_position"
+            order_root = root / "orders"
+            signal_root = root / "signals"
+            timing_root = root / "timing_positions"
+            timing_state_root = root / "timing_state"
+            timing_audit_root = root / "timing_audit"
+            daily_root = root / "daily"
+            mdl_root = root / "mdl"
+            output_root.mkdir()
+            signal_root.mkdir()
+            market_root = daily_root / "20260810"
+            market_root.mkdir(parents=True)
+            mdl_day = mdl_root / "20260811"
+            mdl_day.mkdir(parents=True)
+
+            previous = output_root / "verified_position_20260810.csv"
+            pd.DataFrame(
+                {
+                    "symbol": ["000003.SZ"],
+                    "weight": [0.05],
+                    "holding_number": [5000],
+                    "date": [20260810],
+                }
+            ).to_csv(previous, index=False)
+            pd.DataFrame(
+                {
+                    "date": [20260811],
+                    "000001.SZ": [3.0],
+                    "000002.SZ": [2.0],
+                    "000003.SZ": [1.0],
+                }
+            ).to_csv(signal_root / "20260811_signal.csv", index=False)
+            pd.DataFrame(
+                {
+                    "": ["000001", "000002", "000003"],
+                    "total rank": [3.0, 2.0, 1.0],
+                    "cmv": [1000, 900, 800],
+                }
+            ).to_csv(
+                signal_root
+                / "2026-08-11_signal_noon_type0_basic_risk_control.csv",
+                index=False,
+            )
+            pd.DataFrame(
+                {
+                    "wind_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                    "mkt_equd.CLOSE_PRICE": [1.0, 1.0, 1.0],
+                    "dy1d_exposure_sw21.Banks": [1, 0, 0],
+                    "dy1d_exposure_sw21.Media": [0, 1, 0],
+                    "dy1d_exposure_sw21.HealthCare": [0, 0, 1],
+                }
+            ).to_parquet(market_root / "tonglian.parquet", index=False)
+
+            for timing_date, stage, target in (
+                ("20260810", "1310", "0.05"),
+                ("20260811", "0936", "0.02"),
+                ("20260811", "1310", "0.01"),
+            ):
+                _write_committed_timing(
+                    position_root=timing_root,
+                    state_root=timing_state_root,
+                    audit_root=timing_audit_root,
+                    trade_date=timing_date,
+                    stage=stage,
+                    target=target,
+                    raw=target,
+                    multiplier="1",
+                    signal_code="10" if stage == "1310" else "00",
+                    combined_state="00+10" if stage == "1310" else "10+00",
+                )
+
+            config = load_config(DEFAULT_CONFIG_PATH)
+            config["portfolio"].update(
+                {
+                    "capital": 100000,
+                    "account_nominal_value_peak": 100000,
+                    "timing_exposure_scale": 1,
+                    "max_security_weight": 1,
+                    "max_industry_weight": 1,
+                }
+            )
+            config["paths"].update(
+                {
+                    "signal_root": str(signal_root),
+                    "daily_his_root": str(daily_root),
+                    "output_root": str(output_root),
+                }
+            )
+            config["price"]["current"]["backup_root"] = str(mdl_root)
+            config["intraday"].update(
+                {
+                    "timing_signal_root": str(timing_root),
+                    "timing_state_root": str(timing_state_root),
+                    "timing_audit_root": str(timing_audit_root),
+                    "state_root": str(root / "state"),
+                    "order_root": str(order_root),
+                    "excluded_bottom_count": 1,
+                    "target_value_tolerance_peak_rate": 0,
+                    "max_stage_turnover_rate": 0,
+                }
+            )
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            common = {
+                "trade_date": "20260811",
+                "config": config_path,
+                "previous_position": previous,
+                "signal": None,
+                "timing_signal": None,
+                "timing_state": None,
+                "timing_audit": None,
+                "previous_timing_signal": None,
+                "previous_timing_state": None,
+                "previous_timing_audit": None,
+                "previous_raw_exposure": None,
+                "market_date": None,
+                "market_data": None,
+                "price_mode": "reference_close",
+                "output_root": None,
+                "state_root": None,
+                "order_root": None,
+            }
+
+            def write_limit_down_snapshot(update_time: str) -> Path:
+                path = mdl_day / "mdl_6_28_0.csv"
+                rows = []
+                for sequence, symbol in enumerate(
+                    ("000001", "000002", "000003"), start=1
+                ):
+                    low = "1.00" if symbol == "000003" else "0.50"
+                    rows.append(
+                        "%s,010,%s,102,T0,1.00,1.50,%s,%s,%d"
+                        % (update_time, symbol, low, update_time, sequence)
+                    )
+                path.write_text(
+                    "UpdateTime,MDStreamID,SecurityID,SecurityIDSource,"
+                    "TradingPhaseCode,LastPrice,HighLimitPrice,LowLimitPrice,"
+                    "LocalTime,SeqNo\n"
+                    + "\n".join(rows)
+                    + "\n",
+                    encoding="utf-8",
+                )
+                return path
+
+            run(argparse.Namespace(stage="0930", **common))
+            morning_mdl = write_limit_down_snapshot("09:35:59.000")
+            morning_audit = run(argparse.Namespace(stage="0936", **common))
+            morning_locked_path = (
+                root / "state" / "20260811" / "planned_orders_1035.csv"
+            )
+            morning_locked = pd.read_csv(morning_locked_path)
+            morning_locked_bytes = morning_locked_path.read_bytes()
+            morning_mdl.unlink()
+            morning_release = run(argparse.Namespace(stage="1035", **common))
+            morning_locked_after = morning_locked_path.read_bytes()
+            morning_published = pd.read_csv(
+                order_root / "zzq_portfolio_20260811_1035_1130_orders.csv"
+            )
+            morning_sellable = pd.read_csv(
+                output_root / "zzq_portfolio_20260811_1035_1130_sellable.csv"
+            )
+
+            afternoon_mdl = write_limit_down_snapshot("13:09:00.000")
+            afternoon_audit = run(argparse.Namespace(stage="1310", **common))
+            afternoon_locked_path = (
+                root / "state" / "20260811" / "planned_orders_1405.csv"
+            )
+            afternoon_locked = pd.read_csv(afternoon_locked_path)
+            afternoon_locked_bytes = afternoon_locked_path.read_bytes()
+            afternoon_mdl.unlink()
+            afternoon_release = run(argparse.Namespace(stage="1405", **common))
+            afternoon_locked_after = afternoon_locked_path.read_bytes()
+            afternoon_published = pd.read_csv(
+                order_root / "zzq_portfolio_20260811_1405_1455_orders.csv"
+            )
+
+        for audit in (morning_audit, afternoon_audit):
+            self.assertTrue(
+                any("limit_down_sell_planned" in item for item in audit["warnings"])
+            )
+            self.assertEqual(
+                audit["tradability"]["state_counts"]["LIMIT_DOWN"], 1
+            )
+        self.assertEqual(set(morning_locked["side"]), {"SELL"})
+        self.assertEqual(set(morning_locked["symbol"]), {"000003.SZ"})
+        self.assertEqual(
+            set(morning_locked["reason"]), {"limit_down_normal_sell"}
+        )
+        self.assertTrue(morning_locked.equals(morning_published))
+        self.assertGreater(
+            int(
+                morning_sellable.set_index("symbol").loc[
+                    "000003.SZ", "sellable_number"
+                ]
+            ),
+            0,
+        )
+        self.assertTrue(afternoon_locked.equals(afternoon_published))
+        self.assertEqual(set(afternoon_locked["side"]), {"SELL"})
+        self.assertEqual(set(afternoon_locked["symbol"]), {"000003.SZ"})
+        self.assertEqual(morning_locked_after, morning_locked_bytes)
+        self.assertEqual(afternoon_locked_after, afternoon_locked_bytes)
+        self.assertTrue(morning_release["published_from_locked_plan"])
+        self.assertTrue(afternoon_release["published_from_locked_plan"])
 
 
 if __name__ == "__main__":

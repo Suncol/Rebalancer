@@ -154,8 +154,118 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> Dict[str, object]:
             raise ValueError(
                 "config.price.current.%s.filters must be an object" % exchange
             )
+        tradability = exchange_config.get("tradability")
+        if not isinstance(tradability, dict):
+            raise ValueError(
+                "config.price.current.%s.tradability must be an object"
+                % exchange
+            )
+        common_tradability_keys = {"status_column", "local_time_column"}
+        exchange_keys = (
+            common_tradability_keys.union({"static_limits"})
+            if exchange == "shanghai"
+            else common_tradability_keys.union(
+                {"high_limit_column", "low_limit_column"}
+            )
+        )
+        _require_keys(
+            tradability,
+            "price.current.%s.tradability" % exchange,
+            exchange_keys,
+        )
+        for key in exchange_keys.difference({"static_limits"}):
+            if not str(tradability[key]).strip():
+                raise ValueError(
+                    "config.price.current.%s.tradability.%s must be non-empty"
+                    % (exchange, key)
+                )
+        if exchange == "shanghai":
+            static_limits = tradability["static_limits"]
+            if not isinstance(static_limits, dict):
+                raise ValueError(
+                    "config.price.current.shanghai.tradability.static_limits "
+                    "must be an object"
+                )
+            static_keys = {
+                "filename",
+                "encoding",
+                "security_column",
+                "time_column",
+                "sequence_column",
+                "high_limit_column",
+                "low_limit_column",
+                "filters",
+            }
+            _require_keys(
+                static_limits,
+                "price.current.shanghai.tradability.static_limits",
+                static_keys,
+            )
+            if not isinstance(static_limits["filters"], dict):
+                raise ValueError(
+                    "config.price.current.shanghai.tradability.static_limits.filters "
+                    "must be an object"
+                )
+            for column, allowed in static_limits["filters"].items():
+                if not isinstance(allowed, list) or not allowed or not all(
+                    isinstance(item, str) and item.strip() for item in allowed
+                ):
+                    raise ValueError(
+                        "config.price.current.shanghai.tradability.static_limits."
+                        "filters.%s must be a non-empty list of strings" % column
+                    )
     if not isinstance(realtime, dict) or realtime.get("provider") != "placeholder":
         raise ValueError("config.price.realtime.provider must be placeholder")
+
+    intraday = config.get("intraday")
+    if not isinstance(intraday, dict):
+        raise ValueError("config.intraday must be an object")
+    tradability_policy = intraday.get("tradability")
+    if not isinstance(tradability_policy, dict):
+        raise ValueError("config.intraday.tradability must be an object")
+    _require_keys(
+        tradability_policy,
+        "intraday.tradability",
+        {
+            "enabled",
+            "max_observation_age_seconds",
+            "missing_data_policy",
+            "halt_policy",
+            "limit_up_policy",
+            "limit_down_policy",
+        },
+    )
+    if not isinstance(tradability_policy["enabled"], bool):
+        raise ValueError("config.intraday.tradability.enabled must be boolean")
+    age = tradability_policy["max_observation_age_seconds"]
+    if isinstance(age, bool):
+        raise ValueError(
+            "config.intraday.tradability.max_observation_age_seconds must be "
+            "a positive integer"
+        )
+    try:
+        parsed_age = int(age)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            "config.intraday.tradability.max_observation_age_seconds must be "
+            "a positive integer"
+        ) from exc
+    if parsed_age <= 0 or str(parsed_age) != str(age):
+        raise ValueError(
+            "config.intraday.tradability.max_observation_age_seconds must be "
+            "a positive integer"
+        )
+    expected_policies = {
+        "missing_data_policy": "skip_constraint",
+        "halt_policy": "freeze_both_sides",
+        "limit_up_policy": "freeze_both_sides",
+        "limit_down_policy": "block_buy_allow_normal_sell",
+    }
+    for key, expected in expected_policies.items():
+        if tradability_policy[key] != expected:
+            raise ValueError(
+                "config.intraday.tradability.%s must be %s" % (key, expected)
+            )
 
     filename_template = str(output["filename_template"])
     if "{signal_date}" not in filename_template:

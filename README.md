@@ -59,6 +59,11 @@ uv run python -c 'import prefect; print(prefect.__version__)'
 阶段必须形成严格前缀。`0936`/`1310` 择时是对应 portfolio stage 的依赖，不进入 portfolio
 `completed_stages`。同一交易日的自动和人工流程共用一个非阻塞文件锁。
 
+`0936` 和 `1310` 还会在各自固定价格截止点读取当日 MDL 可交易状态，并把同一次优化得到的两段
+订单一起锁定：停牌或涨停不买不卖，已有持仓保持不变；跌停不买，但已有持仓仍可按 T+1、整手、
+阶段拆分、方向和换手规则正常规划卖出，不强制清仓。`1035`/`1405` 不重读行情，也不根据后续
+状态重新优化。`sellable_number` 始终只表示法定/T+1 可卖数量，不因临时行情状态归零。
+
 ## 择时可随时补算
 
 择时不再要求进程恰好在采样起点启动。计算仍严格使用原业务窗口：
@@ -182,6 +187,8 @@ uv run rebalancer-serve
 - 所有会写交易产物的 Prefect task 都是 `retries=0` 且禁用 result cache。
 - 已完整提交的 stage 是幂等 no-op；partial artifact 会停止并要求人工核对。
 - Prefect 不会删除 target、orders、audit 或 state 来“恢复”。
+- 日内 state 从完整新交易日开始使用 `version: 4`，并在 `0930` 固化可交易性策略和 MDL 源契约；
+  盘中不迁移 v3，也不允许在 `0936/1310` 前更换该契约。
 - `1035`/`1405` 会重新校验订单 symbol/side、有限正整数数量和板块交易单位，并验证“上一阶段
   target/sellable + 锁定 orders = 锁定 target/sellable（含 T+1）”；失败时不发布、不推进 state，
   但不会比较内部计划文件的 hash、size、mtime 或保存时身份，也不会在发布时重新优化。

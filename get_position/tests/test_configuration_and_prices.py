@@ -25,6 +25,24 @@ SHANGHAI_CONFIG = {
     "time_column": "UpdateTime",
     "sequence_column": "SeqNo",
     "filters": {},
+    "tradability": {
+        "status_column": "InstruStatus",
+        "local_time_column": "LocalTime",
+        "static_limits": {
+            "filename": "mdl_4_23_0.csv",
+            "encoding": "gb18030",
+            "security_column": "SecurityID",
+            "time_column": "UpdateTime",
+            "sequence_column": "SeqNo",
+            "high_limit_column": "HighLimitPrice",
+            "low_limit_column": "LowLimitPrice",
+            "filters": {
+                "MarketClass": ["ASHR"],
+                "AssetClass": ["ES"],
+                "SubAssetClass": ["ASH", "KSH"],
+            },
+        },
+    },
 }
 SHENZHEN_CONFIG = {
     "filename": "mdl_6_28_0.csv",
@@ -33,6 +51,21 @@ SHENZHEN_CONFIG = {
     "time_column": "UpdateTime",
     "sequence_column": "SeqNo",
     "filters": {"MDStreamID": "010", "SecurityIDSource": "102"},
+    "tradability": {
+        "status_column": "TradingPhaseCode",
+        "local_time_column": "LocalTime",
+        "high_limit_column": "HighLimitPrice",
+        "low_limit_column": "LowLimitPrice",
+    },
+}
+
+TRADABILITY_CONFIG = {
+    "enabled": True,
+    "max_observation_age_seconds": 300,
+    "missing_data_policy": "skip_constraint",
+    "halt_policy": "freeze_both_sides",
+    "limit_up_policy": "freeze_both_sides",
+    "limit_down_policy": "block_buy_allow_normal_sell",
 }
 
 
@@ -107,6 +140,17 @@ class ConfigurationTest(unittest.TestCase):
         self.assertEqual(
             config["price"]["current"]["backup_root"],
             "/home/sunc/L2Flow/MDL/msg_backup",
+        )
+        self.assertEqual(config["intraday"]["tradability"], TRADABILITY_CONFIG)
+        self.assertEqual(
+            config["price"]["current"]["shanghai"]["tradability"]
+            ["status_column"],
+            "InstruStatus",
+        )
+        self.assertEqual(
+            config["price"]["current"]["shenzhen"]["tradability"]
+            ["status_column"],
+            "TradingPhaseCode",
         )
 
     def test_invalid_price_mode_is_rejected(self) -> None:
@@ -273,6 +317,136 @@ class PriceProviderTest(unittest.TestCase):
         self.assertEqual(
             result.metadata["sources"]["4.4"]["requested_rows_after_cutoff"], 1
         )
+
+    def test_mdl_provider_derives_limit_and_halt_direction_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            day_root = Path(directory) / "20260810"
+            day_root.mkdir()
+            (day_root / "mdl_4_4_0.csv").write_text(
+                "UpdateTime,SecurityID,LastPrice,InstruStatus,LocalTime,SeqNo\n"
+                "09:35:59.000,600000,10.08,TRADE,09:35:59.100,1\n"
+                "09:35:59.000,600001,8.00,SUSP,09:35:59.100,2\n",
+                encoding="utf-8",
+            )
+            (day_root / "mdl_4_23_0.csv").write_text(
+                "SecurityID,UpdateTime,MarketClass,AssetClass,SubAssetClass,"
+                "HighLimitPrice,LowLimitPrice,LocalTime,SeqNo\n"
+                "600000,08:00:00.000,ASHR,ES,ASH,10.08,8.24,08:00:00.100,1\n"
+                "600001,08:00:00.000,ASHR,ES,ASH,8.80,7.20,08:00:00.100,2\n",
+                encoding="gb18030",
+            )
+            (day_root / "mdl_6_28_0.csv").write_text(
+                "UpdateTime,MDStreamID,SecurityID,SecurityIDSource,"
+                "TradingPhaseCode,LastPrice,HighLimitPrice,LowLimitPrice,"
+                "LocalTime,SeqNo\n"
+                "09:35:59.000,010,000001,102,T0,9.00,11.00,9.00,"
+                "09:35:59.100,1\n",
+                encoding="utf-8",
+            )
+            provider = MdlBackupPriceProvider(
+                backup_root=Path(directory),
+                shanghai=SHANGHAI_CONFIG,
+                shenzhen=SHENZHEN_CONFIG,
+                chunk_rows=2,
+                business_time_cutoff="09:36:00.000",
+                tradability=TRADABILITY_CONFIG,
+            )
+
+            result = provider.load_prices(
+                ["600000.SH", "600001.SH", "000001.SZ"],
+                pd.Timestamp("2026-08-10"),
+            )
+
+        status = result.tradability.set_index("symbol")
+        self.assertEqual(status.loc["600000.SH", "tradability_state"], "LIMIT_UP")
+        self.assertFalse(bool(status.loc["600000.SH", "buy_allowed"]))
+        self.assertFalse(bool(status.loc["600000.SH", "sell_allowed"]))
+        self.assertEqual(status.loc["600001.SH", "tradability_state"], "HALTED")
+        self.assertFalse(bool(status.loc["600001.SH", "buy_allowed"]))
+        self.assertFalse(bool(status.loc["600001.SH", "sell_allowed"]))
+        self.assertEqual(status.loc["000001.SZ", "tradability_state"], "LIMIT_DOWN")
+        self.assertFalse(bool(status.loc["000001.SZ", "buy_allowed"]))
+        self.assertTrue(bool(status.loc["000001.SZ", "sell_allowed"]))
+
+    def test_stale_tradability_observation_skips_constraints(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            day_root = Path(directory) / "20260810"
+            day_root.mkdir()
+            (day_root / "mdl_4_4_0.csv").write_text(
+                "UpdateTime,SecurityID,LastPrice,InstruStatus,LocalTime,SeqNo\n"
+                "09:30:59.000,600000,10.08,SUSP,09:30:59.100,1\n",
+                encoding="utf-8",
+            )
+            (day_root / "mdl_4_23_0.csv").write_text(
+                "SecurityID,UpdateTime,MarketClass,AssetClass,SubAssetClass,"
+                "HighLimitPrice,LowLimitPrice,LocalTime,SeqNo\n"
+                "600000,08:00:00.000,ASHR,ES,ASH,10.08,8.24,08:00:00.100,1\n",
+                encoding="gb18030",
+            )
+            provider = MdlBackupPriceProvider(
+                backup_root=Path(directory),
+                shanghai=SHANGHAI_CONFIG,
+                shenzhen=SHENZHEN_CONFIG,
+                business_time_cutoff="09:36:00.000",
+                tradability=TRADABILITY_CONFIG,
+            )
+
+            result = provider.load_prices(
+                ["600000.SH"], pd.Timestamp("2026-08-10")
+            )
+
+        row = result.tradability.iloc[0]
+        self.assertEqual(row["status_quality"], "STALE")
+        self.assertEqual(row["tradability_state"], "UNKNOWN")
+        self.assertTrue(bool(row["buy_allowed"]))
+        self.assertTrue(bool(row["sell_allowed"]))
+        self.assertTrue(
+            any(
+                "tradability_data_partial" in warning
+                for warning in result.metadata["tradability"]["warnings"]
+            )
+        )
+
+    def test_required_current_price_file_still_fails_when_tradability_is_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "20260810").mkdir()
+            provider = MdlBackupPriceProvider(
+                backup_root=Path(directory),
+                shanghai=SHANGHAI_CONFIG,
+                shenzhen=SHENZHEN_CONFIG,
+                business_time_cutoff="09:36:00.000",
+                tradability=TRADABILITY_CONFIG,
+            )
+
+            with self.assertRaisesRegex(
+                FileNotFoundError, "MDL snapshot file does not exist"
+            ):
+                provider.load_prices(
+                    ["600000.SH"], pd.Timestamp("2026-08-10")
+                )
+
+    def test_optional_state_load_fails_open_per_missing_market(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "20260810").mkdir()
+            provider = MdlBackupPriceProvider(
+                backup_root=Path(directory),
+                shanghai=SHANGHAI_CONFIG,
+                shenzhen=SHENZHEN_CONFIG,
+                business_time_cutoff="09:36:00.000",
+                tradability=TRADABILITY_CONFIG,
+                strict_dynamic_files=False,
+            )
+
+            result = provider.load_prices(
+                ["600000.SH", "000001.SZ"], pd.Timestamp("2026-08-10")
+            )
+
+        status = result.tradability.set_index("symbol")
+        self.assertEqual(set(status["tradability_state"]), {"UNKNOWN"})
+        self.assertTrue(status["buy_allowed"].all())
+        self.assertTrue(status["sell_allowed"].all())
+        self.assertEqual(result.metadata["sources"]["4.4"]["status"], "unavailable")
+        self.assertEqual(result.metadata["sources"]["6.28"]["status"], "unavailable")
 
     def test_mdl_sliced_provider_uses_strict_window_and_expands_missing(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -31,7 +31,8 @@
 - 接收成交、部分成交、废单、撤单或资金回报。
 - 根据真实成交结果修正下一阶段起始持仓。
 - 决定限价、市价、撤单重报和尾盘未成交处理策略。
-- 实时检查停牌、涨跌停、券商可用资金和券商返回的可卖数量。
+- 做交易网关级的最终停牌/涨跌停复核，或检查券商可用资金和券商返回的可卖数量。仓位规划器会在
+  `0936/1310` 使用近实时 MDL 状态，但它不是最终下单确认。
 
 当前版本假设每个已发布阶段的订单全部成交。目标仓位和 sellable 文件是这一假设下的计划结果，
 不是券商成交回报。在成交反馈接入前，应将本程序用于模拟盘或“计划生成 + 受控外部执行”；
@@ -68,6 +69,10 @@
 2%。净买入阶段限制替换卖出，净卖出阶段限制替换买入；用于改变总仓位的未配对净交易不占该
 额度。`1035` 和 `1405` 只发布前一规划阶段锁定的后半段计划，不重新加载行情、股票 signal 或
 择时 signal。
+
+可交易性也按“规划时锁定、发布时不重算”处理。`0936` 选定的状态同时约束 `0936/1035`，`1310`
+选定的状态同时约束 `1310/1405`：停牌或涨停不买不卖并冻结已有股数；跌停不买，但已有持仓仍可
+按优化器原有规则正常卖出，不强平。`sellable_number` 仍只反映 T+1/法定可卖，不因临时状态归零。
 
 自动与人工运行是两个独立入口：
 
@@ -113,6 +118,7 @@ uv run rebalancer-manual timing --trade-date 20260811 --stage 1310
 | 前一日行业和昨收快照 | `/home/daily_his/20260810/tonglian.parquet` |
 | 当日上海 MDL 行情 | `/home/sunc/L2Flow/MDL/msg_backup/20260811/mdl_4_4_0.csv` |
 | 当日深圳 MDL 行情 | `/home/sunc/L2Flow/MDL/msg_backup/20260811/mdl_6_28_0.csv` |
+| 当日上海涨跌停静态定义 | `/home/sunc/L2Flow/MDL/msg_backup/20260811/mdl_4_23_0.csv` |
 | 上午择时参考排名 | `market_timing/2026-08-07_signal_close_t5_remove_tui.csv` |
 | 下午择时参考排名及价格 | `market_timing/2026-08-10_signal_noon_type0_basic_risk_control.csv` |
 
@@ -152,13 +158,16 @@ test -f "market_timing/output/${PREVIOUS_DATE}_1310_timing.json"
 
 test -f "/home/daily_his/${PREVIOUS_DATE}/tonglian.parquet"
 test -f "/home/sunc/L2Flow/MDL/msg_backup/${TRADE_DATE}/mdl_4_4_0.csv"
+test -f "/home/sunc/L2Flow/MDL/msg_backup/${TRADE_DATE}/mdl_4_23_0.csv"
 test -f "/home/sunc/L2Flow/MDL/msg_backup/${TRADE_DATE}/mdl_6_28_0.csv"
 
 test -f "market_timing/${MORNING_REFERENCE_DATE}_signal_close_t5_remove_tui.csv"
 test -f market_timing/2026-08-10_signal_noon_type0_basic_risk_control.csv
 ```
 
-这些命令成功时没有输出，退出码为 `0`。任一检查失败时，不应继续相应阶段。
+这些命令成功时没有输出，退出码为 `0`。作为当前价格源所需的 `4.4/6.28`、择时、持仓或 signal
+检查失败时，不应继续相应阶段。`4.23` 只提供沪市涨跌停静态值；它缺失时程序会对受影响 symbol
+跳过涨跌停约束并告警，而不是把缺失误判为正常或阻断其他市场，但值班人员仍应调查数据源。
 
 ## 5. 正常交易日运行示例
 
@@ -280,6 +289,18 @@ account_nominal_value_peak` 的误差带内；只要误差带可达，就在带�
 后再由第二阶段反向修正。两个阶段各有独立的 2% 替换换手上限，并保留个股上限、行业上限和
 T+1 约束。
 
+同一次行情选择还会锁定上午两段的可交易性。沪市停牌只看动态 `4.4.InstruStatus=SUSP`，涨跌停
+使用 `4.4.LastPrice` 与当日 `4.23.HighLimitPrice/LowLimitPrice`；深市停牌只看动态
+`6.28.TradingPhaseCode`（去空格后为 `H0`，或第二位为 `1`），涨跌停使用同一条 `6.28` 的
+`LastPrice/HighLimitPrice/LowLimitPrice`。不使用 `4.23.Status` 或 `6.51.SecurityStatus` 判断盘中
+停牌。数值以正数 `Decimal` 精确相等判断。
+
+- 停牌、涨停：禁止买卖，已有股数在 `0936/1035` 两段保持不变。
+- 跌停：禁止买入；已有持仓若原优化目标需要减仓，仍按 T+1、整手、60/40、方向和换手规则卖出，
+  不会被强制清仓。
+- 观测相对 09:36 固定截止点超过 300 秒，或市场/symbol/字段缺失：只跳过对应状态约束，并写入
+  `tradability_data_partial` warning/audit。
+
 ### 5.4 10:35 上午第二段调仓
 
 ```bash
@@ -297,8 +318,9 @@ cd /home/sunc/code/Rebalancer
 rebalance_plan/zzq_portfolio_20260811_1035_1130_orders.csv
 ```
 
-`1035` 不重新计算，只发布 `0936` 已锁定的上午剩余净变化和第二阶段替换换手。该阶段自身的替换
-换手上限仍为配置资本的 2%。
+`1035` 不重新计算，也不重读可交易状态，只发布 `0936` 已锁定的上午剩余净变化和第二阶段替换
+换手。该阶段自身的替换换手上限仍为配置资本的 2%。即使规划后 MDL 文件缺失或状态变化，发布
+内容也不改变；交易网关仍必须在真正下单前做最终校验。
 
 ### 5.5 午间准备
 
@@ -368,10 +390,13 @@ rebalance_plan/zzq_portfolio_20260811_1310_1405_orders.csv
 上限。减仓阶段的替换买入不得超过扣除该阶段净减仓后剩余的卖出金额，因此不会先过度减仓再在
 第二阶段反向买回。程序同时保存 `1405` 所需的剩余规划。
 
+`1310` 按 13:09:10 固定截止点重新选择下午状态，规则与上午相同；该选择同时锁定
+`1310/1405`。跌停持仓的卖出仍只是订单规划，可能因封单而无法成交，不能把生成订单解释为已成交。
+
 ### 5.8 14:04 提前发布下午第二段调仓
 
 自动调度在 14:04 发布并同步逻辑阶段 `1405`，但阶段名、文件窗口和订单执行时间保持不变。
-`1405` 只校验并发布 `1310` 已锁定的后半段规划，不重新读取行情或重新计算。外部执行器必须
+`1405` 只校验并发布 `1310` 已锁定的后半段规划，不重新读取行情、可交易状态或重新计算。外部执行器必须
 等到 14:05 才开始消费订单，不能因为文件提前出现而提前交易。
 
 ```bash
@@ -554,6 +579,9 @@ target_position/intraday/YYYYMMDD/planned_orders_STAGE.csv
 [warning] target_exposure_unreachable: ...
 [warning] target_value_tolerance_unreachable: ...
 [warning] opening_restore_buy_shortfall: ...
+[warning] tradability_data_partial: ...
+[warning] tradability_frozen_holdings: ...
+[warning] limit_down_sell_planned: ...
 ```
 
 主要 warning 含义：
@@ -565,6 +593,9 @@ target_position/intraday/YYYYMMDD/planned_orders_STAGE.csv
 | `target_exposure_unreachable` | `0930` 卖出全部可执行股份仍无法降至开盘恢复目标 | 保留不可卖仓位并记录开盘目标缺口 |
 | `target_value_tolerance_unreachable` | 整手、T+1、每阶段换手或持仓上限使最终金额无法进入 ±0.5% 误差带 | 先选择金额偏差最小的可执行组合，再在相同最小偏差内最大化 signal |
 | `opening_restore_buy_shortfall` | 整手、个股或行业上限导致开盘恢复不足 | 保留实际可执行结果并记录缺口 |
+| `tradability_data_partial` | 某市场、symbol、字段缺失或状态相对固定截止点超过 300 秒 | 对受影响状态约束 fail-open，记录数量和样例，不把旧状态当作正常或停牌 |
+| `tradability_frozen_holdings` | 已有停牌/涨停（或上下限矛盾）持仓无法买卖 | 两段均保持规划时开盘股数；sellable 仍保持 T+1 含义 |
+| `limit_down_sell_planned` | 优化器按原目标为跌停持仓生成了卖单 | 不强平；数量仍受全部原约束，且订单可能无法成交 |
 
 这些 warning 按当前需求不阻断阶段。调度器仍应记录并告警给值班人员，尤其是
 `target_value_tolerance_unreachable` 和持续多日的 `pending_exit`。
@@ -634,13 +665,18 @@ invocation_status=no_op_already_completed
 `signals/YYYYMMDD_signal.csv`。`1310` 会独立固定当日午盘股票 signal 文件身份；`1405` 只发布
 已锁定规划，不重新读取 signal。任一阶段使用的文件在读取时发生变化都会停止，不能静默覆盖。
 
-### 开盘恢复规划契约变化
+### 开盘恢复与可交易性契约变化
 
-日内 state schema 保持 `version 3`，本次规划逻辑不增加新版本字段或新版本门槛。同一交易日内，
-`0936` 会校验 `0930` 已提交的 `morning_plan_contract`，其中包括 4% 买入上限、金额容差、每阶段
-换手上限、持仓上限、上午拆分比例和交易单位；参数不一致
-时停止，不能手工补写 state 绕过检查。该日完整提交 `1405` 后，下一交易日 `0930` 仍按正常跨日
-路径读取前一交易日的 `1405_1455` 最终 target，不受同日规划契约校验影响。
+从一个全新交易日的 `0930` 开始，日内 state schema 使用 `version 4`。`0930` 除了提交
+`morning_plan_contract`，还提交顶层 `tradability_contract`，固定 300 秒新鲜度策略、停牌/涨跌停
+规则、MDL backup root、文件名、filters 和状态/限价字段映射。`0936` 与 `1310` 都会比较当前配置
+和已提交契约；任何盘中变化都会停止，不能手工补写 state 绕过。
+
+已有的盘中 v3 交易日不迁移成 v4：不要在 `0930` 之后切换规则。若 v3 日已经由规划阶段锁定了
+发布文件，`1035/1405` 仍只按原发布校验继续，不重新优化；新规则应从下一个完整交易日启用。
+同一交易日内，`0936` 还会校验 4% 买入上限、金额容差、每阶段换手上限、持仓上限、上午拆分比例
+和交易单位。该日完整提交 `1405` 后，下一交易日 `0930` 仍按正常跨日路径读取前一交易日的
+`1405_1455` 最终 target。
 
 ### 择时数据不一致
 

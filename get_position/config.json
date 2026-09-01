@@ -29,6 +29,14 @@
         "ordering_grace_milliseconds": 5000
       }
     },
+    "tradability": {
+      "enabled": true,
+      "max_observation_age_seconds": 300,
+      "missing_data_policy": "skip_constraint",
+      "halt_policy": "freeze_both_sides",
+      "limit_up_policy": "freeze_both_sides",
+      "limit_down_policy": "block_buy_allow_normal_sell"
+    },
     "timing_signal_root": "timing_signals",
     "timing_state_root": "market_timing/state",
     "timing_audit_root": "market_timing/output",
@@ -70,7 +78,25 @@
         "price_column": "LastPrice",
         "time_column": "UpdateTime",
         "sequence_column": "SeqNo",
-        "filters": {}
+        "filters": {},
+        "tradability": {
+          "status_column": "InstruStatus",
+          "local_time_column": "LocalTime",
+          "static_limits": {
+            "filename": "mdl_4_23_0.csv",
+            "encoding": "gb18030",
+            "security_column": "SecurityID",
+            "time_column": "UpdateTime",
+            "sequence_column": "SeqNo",
+            "high_limit_column": "HighLimitPrice",
+            "low_limit_column": "LowLimitPrice",
+            "filters": {
+              "MarketClass": ["ASHR"],
+              "AssetClass": ["ES"],
+              "SubAssetClass": ["ASH", "KSH"]
+            }
+          }
+        }
       },
       "shenzhen": {
         "filename": "mdl_6_28_0.csv",
@@ -81,6 +107,12 @@
         "filters": {
           "MDStreamID": "010",
           "SecurityIDSource": "102"
+        },
+        "tradability": {
+          "status_column": "TradingPhaseCode",
+          "local_time_column": "LocalTime",
+          "high_limit_column": "HighLimitPrice",
+          "low_limit_column": "LowLimitPrice"
         }
       }
     },

@@ -26,6 +26,33 @@ orders. `1310` similarly locks the complete afternoon plan and `1405` only
 publishes the remainder. Release stages do not reload prices, stock signals, or
 timing signals.
 
+## Market-state constraints
+
+Market-state constraints are selected only while optimizing `0936` and `1310`.
+The selected snapshot applies to both phases of that round, so a later release
+does not reinterpret a locked order using newer market data:
+
+| Selected state | Buy | Sell existing holdings | Two-phase behavior |
+|---|---:|---:|---|
+| halted | blocked | blocked | opening shares are frozen in both phases |
+| limit up | blocked | blocked | opening shares are frozen in both phases |
+| limit down | blocked | allowed | normal optimizer reduction only; no forced liquidation |
+| normal/unknown/stale | allowed | allowed | ordinary rules; unknown/stale is fail-open with warning |
+
+All existing constraints still apply to a permitted limit-down sale, including
+T+1, board trading units, 60/40 or 50/50 phase splitting, aggregate direction,
+and independent replacement-turnover limits. `sellable_number` remains a pure
+T+1/statutory quantity and is never zeroed by temporary market status. The
+orders are plans only: a limit-down sell may not fill, and no broker order is
+sent by this repository.
+
+Shanghai suspension uses `4.4 InstruStatus == SUSP`; Shenzhen uses a stripped
+`6.28 TradingPhaseCode` equal to `H0` or with second character `1`. Shanghai
+limit prices come from the same-date `4.23` static definition and the last
+price from `4.4`; Shenzhen uses last/high/low from the same `6.28` row. Positive
+numeric strings are compared exactly with `Decimal`. `4.23.Status` and
+`6.51.SecurityStatus` are not interpreted as dynamic suspension.
+
 The morning portfolio stages use `signals/YYYYMMDD_signal.csv`. The `1310`
 portfolio stage independently loads the current session's
 `signals/YYYY-MM-DD_signal_noon_type0_basic_risk_control.csv`, using its
@@ -199,9 +226,12 @@ on the `1310` timing result. If no portfolio can reach the 0.5% amount band, the
 audit emits `target_value_tolerance_unreachable` with the minimum achievable
 gap.
 
-The portfolio intraday state schema remains `version: 3`. No new state version
-is used for this planning change. A same-session `0936` still validates the
-`0930` opening-restoration contract stored in that state. Across sessions,
+The portfolio intraday state schema is `version: 4` for a trading day newly
+started by `0930`. It commits a `tradability_contract` containing the policy,
+backup root, filenames, filters, and status/limit column mappings. Both `0936`
+and `1310` reject same-session changes to that contract; an in-progress v3 day
+is not migrated to v4. A same-session `0936` also validates the `0930`
+opening-restoration contract stored in state. Across sessions,
 `0930` reads the preceding XSHG session's final `1405_1455` target only when its
 state commits all five stages; an unrelated plain day-end target does not
 replace that committed source.
@@ -239,6 +269,13 @@ fallback. Cutoffs are 09:30:00.000 for `0930`, 09:36:00.000 for `0936`, and
 `[13:08:10.000, 13:09:10.000)` MDL window and, only for missing securities,
 expands back to 13:04:10.000. The other stages retain the full-file reader.
 Use `--price-mode reference_close` for deterministic historical tests.
+
+Dynamic tradability observations older than 300 seconds at the fixed cutoff
+are `STALE`. Missing files, markets, symbols, fields, or invalid observations
+skip only the affected state constraint and emit `tradability_data_partial`.
+A required `current` price load still fails when an entire configured `4.4` or
+`6.28` file is absent. `0930` does not apply tradability, while `1035/1405` do
+not load it at all.
 
 Every public artifact uses the execution-start and target-time window in its
 filename. The stage-to-window mapping is `0930_0936`, `0936_1035`,

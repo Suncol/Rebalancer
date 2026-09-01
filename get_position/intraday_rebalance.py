@@ -338,6 +338,7 @@ def prepare_market_table(
     industry: pd.DataFrame,
     prices: pd.DataFrame,
     held_symbols: pd.Series,
+    tradability: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     required_industry = {"symbol", "industry", "industry_match_count"}
     required_prices = {"symbol", "price_cents"}
@@ -365,6 +366,33 @@ def prepare_market_table(
     market = market.merge(
         prices[price_columns], on="symbol", how="left", validate="one_to_one"
     )
+    if tradability is not None:
+        required_tradability = {
+            "symbol",
+            "buy_allowed",
+            "sell_allowed",
+            "tradability_state",
+            "tradability_reason",
+        }
+        missing_tradability = required_tradability.difference(
+            tradability.columns
+        )
+        if missing_tradability:
+            raise ValueError(
+                "tradability table columns are incomplete: %s"
+                % sorted(missing_tradability)
+            )
+        tradability_columns = ["symbol"] + [
+            column
+            for column in tradability.columns
+            if column != "symbol"
+        ]
+        market = market.merge(
+            tradability[tradability_columns],
+            on="symbol",
+            how="left",
+            validate="one_to_one",
+        )
     price_numeric = pd.to_numeric(market["price_cents"], errors="coerce")
     market["price_cents"] = pd.Series(pd.NA, index=market.index, dtype="Int64")
     valid_price = price_numeric.notna() & np.isfinite(price_numeric) & price_numeric.gt(0)
@@ -378,7 +406,54 @@ def prepare_market_table(
         & market["industry"].notna()
         & market["industry_match_count"].eq(1)
     )
-    return market
+    return _normalize_market_tradability(market)
+
+
+def _normalize_market_tradability(market: pd.DataFrame) -> pd.DataFrame:
+    normalized = market.copy()
+
+    def permission(column: str) -> pd.Series:
+        if column not in normalized.columns:
+            return pd.Series(True, index=normalized.index, dtype=bool)
+        values = normalized[column]
+        result = pd.Series(True, index=normalized.index, dtype=bool)
+        boolean = values.map(
+            lambda value: (
+                value
+                if isinstance(value, (bool, np.bool_))
+                else (
+                    str(value).strip().lower() == "true"
+                    if str(value).strip().lower() in {"true", "false"}
+                    else True
+                )
+            )
+        )
+        result.loc[:] = boolean.astype(bool)
+        return result
+
+    normalized["buy_allowed"] = permission("buy_allowed")
+    normalized["sell_allowed"] = permission("sell_allowed")
+    if "tradability_state" not in normalized.columns:
+        normalized["tradability_state"] = "UNKNOWN"
+    else:
+        normalized["tradability_state"] = (
+            normalized["tradability_state"]
+            .astype("string")
+            .fillna("UNKNOWN")
+            .str.strip()
+            .str.upper()
+            .replace("", "UNKNOWN")
+        )
+    if "tradability_reason" not in normalized.columns:
+        normalized["tradability_reason"] = ""
+    else:
+        normalized["tradability_reason"] = (
+            normalized["tradability_reason"]
+            .astype("string")
+            .fillna("")
+            .str.strip()
+        )
+    return normalized
 
 
 def _validate_opening(
@@ -923,6 +998,7 @@ def _validate_target(
     *,
     security_cap_baseline: Optional[pd.DataFrame] = None,
     industry_cap_baseline: Optional[pd.DataFrame] = None,
+    industry_cap_floor_cents: Optional[Mapping[str, int]] = None,
 ) -> None:
     if len(state) == 0:
         return
@@ -969,6 +1045,17 @@ def _validate_target(
         baseline_value = baseline.groupby("industry", dropna=False)["value"].sum()
         industry_limit = industry_limit.combine(
             baseline_value.reindex(industry.index, fill_value=0), max
+        )
+    if industry_cap_floor_cents:
+        configured_floor = pd.Series(
+            {
+                str(name): int(value)
+                for name, value in industry_cap_floor_cents.items()
+            },
+            dtype="int64",
+        )
+        industry_limit = industry_limit.combine(
+            configured_floor.reindex(industry.index, fill_value=0), max
         )
     over_industry_cap = industry.gt(industry_limit)
     if over_industry_cap.any():
@@ -1226,6 +1313,7 @@ def _plan_intraday_rebalance_for_direction(
     phase2_stage = str(phase2_stage).strip()
     if not phase1_stage or not phase2_stage or phase1_stage == phase2_stage:
         raise ValueError("intraday phase stage names must be non-empty and distinct")
+    market = _normalize_market_tradability(market)
 
     peak_value = (
         rules.capital_cents
@@ -1294,7 +1382,9 @@ def _plan_intraday_rebalance_for_direction(
         minimum_lots = rules.trading_units.minimum_position(symbol) // step
         cap_lots = rules.security_cap_cents // (price_cents * step)
         maximum_lots = max(opening_lots, cap_lots)
-        if not bool(row.buy_eligible):
+        buy_allowed = bool(row.buy_allowed)
+        sell_allowed = bool(row.sell_allowed)
+        if not bool(row.buy_eligible) or not buy_allowed:
             maximum_lots = opening_lots
         if opening_lots == 0 and maximum_lots < minimum_lots:
             continue
@@ -1313,6 +1403,10 @@ def _plan_intraday_rebalance_for_direction(
                 "is_excluded": bool(
                     pd.isna(row.rank) or bool(row.is_excluded)
                 ),
+                "buy_allowed": buy_allowed,
+                "sell_allowed": sell_allowed,
+                "tradability_state": str(row.tradability_state),
+                "tradability_reason": str(row.tradability_reason),
             }
         )
     columns = [
@@ -1327,6 +1421,10 @@ def _plan_intraday_rebalance_for_direction(
         "rank",
         "signal",
         "is_excluded",
+        "buy_allowed",
+        "sell_allowed",
+        "tradability_state",
+        "tradability_reason",
     ]
     optimization = pd.DataFrame(rows, columns=columns)
     if len(optimization) == 0 and current_value:
@@ -1422,19 +1520,27 @@ def _plan_intraday_rebalance_for_direction(
     final_upper = np.full(final_variable_count, np.inf, dtype=float)
     final_integrality = np.zeros(final_variable_count, dtype=np.uint8)
     final_constraints: List[Tuple[Mapping[int, float], float, float]] = []
+    unavoidable_final_lots = np.zeros(n, dtype="int64")
 
     for index, row in enumerate(optimization.itertuples(index=False)):
         minimum_lots = int(row.minimum_lots)
         maximum_lots = int(row.maximum_lots)
-        if int(row.locked_lots) > 0:
-            final_lower[index] = max(int(row.locked_lots), minimum_lots)
+        if int(row.opening_lots) > 0 and not bool(row.sell_allowed):
+            final_lower[index] = int(row.opening_lots)
+            final_upper[index] = int(row.opening_lots)
             final_integrality[index] = 1
+            unavoidable_final_lots[index] = int(row.opening_lots)
+        elif int(row.locked_lots) > 0:
+            final_lower[index] = max(int(row.locked_lots), minimum_lots)
+            final_upper[index] = maximum_lots
+            final_integrality[index] = 1
+            unavoidable_final_lots[index] = int(final_lower[index])
         else:
             final_lower[index] = minimum_lots
+            final_upper[index] = maximum_lots
             final_integrality[index] = 3
-        final_upper[index] = maximum_lots
         final_upper[replacement_start + index] = max(
-            int(row.sellable_lots),
+            int(row.sellable_lots) if bool(row.sell_allowed) else 0,
             max(0, maximum_lots - int(row.opening_lots)),
         )
 
@@ -1446,7 +1552,11 @@ def _plan_intraday_rebalance_for_direction(
         maximum_buy = max(
             0, int(row["maximum_lots"]) - int(row["opening_lots"])
         )
-        maximum_sell = int(row["sellable_lots"])
+        maximum_sell = (
+            int(row["sellable_lots"])
+            if bool(row["sell_allowed"])
+            else 0
+        )
         buy_binary = star_binary_start + 2 * offset
         sell_binary = buy_binary + 1
         final_upper[buy_binary] = 1
@@ -1477,17 +1587,27 @@ def _plan_intraday_rebalance_for_direction(
             ]
         )
 
+    industry_final_cap_cents: Dict[str, int] = {}
     for industry in sorted(set(optimization["industry"])):
         industry_coefficients = {
             index: normalized_lot_values[index]
             for index, value in enumerate(optimization["industry"])
             if str(value) == industry
         }
+        industry_floor_cents = sum(
+            int(unavoidable_final_lots[index]) * int(lot_values[index])
+            for index, value in enumerate(optimization["industry"])
+            if str(value) == industry
+        )
+        industry_final_cap_cents[str(industry)] = max(
+            rules.industry_cap_cents,
+            industry_floor_cents,
+        )
         final_constraints.append(
             (
                 industry_coefficients,
                 -np.inf,
-                rules.industry_cap_cents / peak_value,
+                industry_final_cap_cents[str(industry)] / peak_value,
             )
         )
 
@@ -1854,21 +1974,28 @@ def _plan_intraday_rebalance_for_direction(
         for index, row in enumerate(optimization.itertuples(index=False)):
             minimum_lots = int(row.minimum_lots)
             maximum_lots = int(row.maximum_lots)
+            frozen = int(row.opening_lots) > 0 and not bool(row.sell_allowed)
             minimum_final_lots = (
-                max(int(row.locked_lots), minimum_lots)
-                if int(row.locked_lots) > 0
-                else minimum_lots
+                int(row.opening_lots)
+                if frozen
+                else (
+                    max(int(row.locked_lots), minimum_lots)
+                    if int(row.locked_lots) > 0
+                    else minimum_lots
+                )
             )
             for start in (final_start, intermediate_start):
                 joint_lower[start + index] = minimum_final_lots
-                joint_upper[start + index] = maximum_lots
+                joint_upper[start + index] = (
+                    int(row.opening_lots) if frozen else maximum_lots
+                )
                 joint_integrality[start + index] = (
-                    1 if int(row.locked_lots) > 0 else 3
+                    1 if frozen or int(row.locked_lots) > 0 else 3
                 )
             joint_upper[direction_start + index] = 1
             joint_integrality[direction_start + index] = 1
             maximum_change = max(
-                int(row.sellable_lots),
+                int(row.sellable_lots) if bool(row.sell_allowed) else 0,
                 max(0, maximum_lots - int(row.opening_lots)),
             )
             joint_upper[replacement1_start + index] = maximum_change
@@ -1876,7 +2003,9 @@ def _plan_intraday_rebalance_for_direction(
 
             opening_quantity = int(row.opening_lots)
             maximum_buy = max(0, maximum_lots - opening_quantity)
-            maximum_sell = int(row.sellable_lots)
+            maximum_sell = (
+                int(row.sellable_lots) if bool(row.sell_allowed) else 0
+            )
             joint_constraints.extend(
                 [
                     (
@@ -1926,7 +2055,11 @@ def _plan_intraday_rebalance_for_direction(
                 int(row["maximum_lots"])
                 - int(row["opening_lots"]),
             )
-            maximum_sell = int(row["sellable_lots"])
+            maximum_sell = (
+                int(row["sellable_lots"])
+                if bool(row["sell_allowed"])
+                else 0
+            )
             buy1 = joint_star_start + 4 * offset
             sell1 = buy1 + 1
             buy2 = buy1 + 2
@@ -1992,7 +2125,7 @@ def _plan_intraday_rebalance_for_direction(
                             for index in members
                         },
                         -np.inf,
-                        rules.industry_cap_cents / peak_value,
+                        industry_final_cap_cents[str(industry)] / peak_value,
                     ),
                     (
                         {
@@ -2331,6 +2464,7 @@ def _plan_intraday_rebalance_for_direction(
         rules,
         "%s target" % phase2_stage,
         security_cap_baseline=normalized_opening,
+        industry_cap_floor_cents=industry_final_cap_cents,
     )
     phase1_sellable = apply_t_plus_one(normalized_opening, phase1)
     final_sellable = apply_t_plus_one(phase1_sellable, final)
@@ -2358,7 +2492,9 @@ def _plan_intraday_rebalance_for_direction(
                 continue
             side = "BUY" if change > 0 else "SELL"
             row = market_by_symbol.loc[symbol]
-            if side == "SELL" and (
+            if side == "SELL" and str(row["tradability_state"]) == "LIMIT_DOWN":
+                reason = "limit_down_normal_sell"
+            elif side == "SELL" and (
                 pd.isna(row["rank"]) or bool(row["is_excluded"])
             ):
                 reason = "signal_exit"
@@ -2387,6 +2523,7 @@ def _plan_intraday_rebalance_for_direction(
         phase2_stage,
         build_reason_map(phase1, final),
     )
+    permissions = optimization.set_index("symbol")
     for label, orders in (
         (phase1_stage, phase1_orders),
         (phase2_stage, phase2_orders),
@@ -2402,6 +2539,23 @@ def _plan_intraday_rebalance_for_direction(
             raise AssertionError(
                 "%s orders violate board trading units: %s"
                 % (label, invalid_orders[:10])
+            )
+        prohibited_orders = []
+        for row in orders.itertuples(index=False):
+            symbol = str(row.symbol)
+            if symbol not in permissions.index:
+                continue
+            allowed = (
+                bool(permissions.loc[symbol, "buy_allowed"])
+                if str(row.side) == "BUY"
+                else bool(permissions.loc[symbol, "sell_allowed"])
+            )
+            if not allowed:
+                prohibited_orders.append("%s:%s" % (symbol, row.side))
+        if prohibited_orders:
+            raise AssertionError(
+                "%s orders violate market-state permissions: %s"
+                % (label, prohibited_orders[:10])
             )
 
     def side_value(orders: pd.DataFrame, side: str) -> int:
@@ -2457,7 +2611,15 @@ def _plan_intraday_rebalance_for_direction(
 
     final_by_symbol = final.merge(
         market[
-            ["symbol", "price_cents", "signal", "rank", "is_excluded"]
+            [
+                "symbol",
+                "price_cents",
+                "signal",
+                "rank",
+                "is_excluded",
+                "tradability_state",
+                "tradability_reason",
+            ]
         ],
         on="symbol",
         how="left",
@@ -2499,10 +2661,63 @@ def _plan_intraday_rebalance_for_direction(
                 "market_value": int(row.value) / 100.0,
                 "weight": int(row.value) / rules.capital_cents,
                 "reason": (
-                    "missing_signal" if pd.isna(row.rank) else "excluded_rank"
+                    "market_status_frozen"
+                    if str(row.tradability_state) in {
+                        "HALTED",
+                        "LIMIT_UP",
+                        "CONTRADICTORY",
+                    }
+                    else (
+                        "missing_signal"
+                        if pd.isna(row.rank)
+                        else "excluded_rank"
+                    )
                 ),
             }
         )
+
+    frozen_holdings_details = [
+        {
+            "symbol": str(row.symbol),
+            "tradability_state": str(row.tradability_state),
+            "tradability_reason": str(row.tradability_reason),
+            "holding_number": int(row.opening_lots) * step,
+            "sellable_number": int(row.sellable_lots) * step,
+            "market_value": int(row.opening_lots)
+            * int(row.lot_value_cents)
+            / 100.0,
+        }
+        for row in optimization.itertuples(index=False)
+        if int(row.opening_lots) > 0 and not bool(row.sell_allowed)
+    ]
+    order_frames = [
+        frame for frame in (phase1_orders, phase2_orders) if len(frame)
+    ]
+    limit_down_orders = (
+        pd.concat(order_frames, ignore_index=True)
+        if order_frames
+        else pd.DataFrame(columns=ORDER_COLUMNS)
+    )
+    limit_down_symbols = set(
+        optimization.loc[
+            optimization["tradability_state"].eq("LIMIT_DOWN"), "symbol"
+        ].astype(str)
+    )
+    limit_down_orders = limit_down_orders.loc[
+        limit_down_orders["side"].eq("SELL")
+        & limit_down_orders["symbol"].isin(limit_down_symbols)
+    ].copy()
+    limit_down_sell_details = [
+        {
+            "symbol": str(row.symbol),
+            "stage": str(row.stage),
+            "order_number": int(row.order_number),
+            "reference_price": float(row.reference_price),
+            "notional": float(row.notional),
+            "reason": str(row.reason),
+        }
+        for row in limit_down_orders.itertuples(index=False)
+    ]
 
     warnings: List[str] = []
     if not final_within_tolerance:
@@ -2527,6 +2742,25 @@ def _plan_intraday_rebalance_for_direction(
                 len(residual_excluded),
                 residual_excluded_value / 100.0,
                 residual_excluded_value / rules.capital_cents,
+            )
+        )
+    if frozen_holdings_details:
+        warnings.append(
+            "tradability_frozen_holdings: kept %d halted/limit-up/contradictory "
+            "holdings unchanged through both locked phases; symbols=%s"
+            % (
+                len(frozen_holdings_details),
+                [item["symbol"] for item in frozen_holdings_details[:20]],
+            )
+        )
+    if limit_down_sell_details:
+        warnings.append(
+            "limit_down_sell_planned: planned normal optimizer-driven SELL orders "
+            "for %d limit-down symbols; orders are not forced liquidation and may "
+            "not fill; symbols=%s"
+            % (
+                len({item["symbol"] for item in limit_down_sell_details}),
+                sorted({item["symbol"] for item in limit_down_sell_details})[:20],
             )
         )
 
@@ -2640,6 +2874,16 @@ def _plan_intraday_rebalance_for_direction(
             item["symbol"] for item in pending_exit_details
         ],
         "pending_exit_details": pending_exit_details,
+        "tradability_frozen_holding_count": len(frozen_holdings_details),
+        "tradability_frozen_holding_symbols": [
+            item["symbol"] for item in frozen_holdings_details
+        ],
+        "tradability_frozen_holding_details": frozen_holdings_details,
+        "limit_down_sell_order_count": len(limit_down_sell_details),
+        "limit_down_sell_symbols": sorted(
+            {item["symbol"] for item in limit_down_sell_details}
+        ),
+        "limit_down_sell_details": limit_down_sell_details,
         "optimizer_final_variable_count": final_variable_count,
         "optimizer_phase_variable_count": phase_variable_count,
         "optimizer_final_constraint_count": len(final_constraints),
@@ -2675,6 +2919,7 @@ def plan_intraday_rebalance(
     phase2_stage: str = "1035",
 ) -> IntradayPlan:
     started_at = perf_counter()
+    market = _normalize_market_tradability(market)
     requested_exposure = _decimal(target_exposure, "target_exposure")
     scale = _decimal(exposure_scale, "exposure_scale")
     if not Decimal(0) <= requested_exposure <= Decimal(1):

@@ -86,6 +86,15 @@ back to the reference close for that stock. Set
 `price.current.fallback_to_reference_close` to `false` to reject such stocks
 instead.
 
+For intraday planning, the same selected `4.4`/`6.28` row also supplies the
+dynamic trading status. Shanghai daily limits come from the same-day `4.23`
+static file; Shenzhen limits come from that `6.28` row. A status older than
+300 seconds at the fixed planning cutoff, a missing market/file/symbol/field,
+or an unsupported exchange skips only that market-state constraint and is
+audited as `tradability_data_partial`. Missing whole `4.4`/`6.28` files still
+fail a required `current` price load; only an optional state read accompanying
+`reference_close` fails open.
+
 `weight` is the actual selected-price market value divided by total capital.
 The generator ranks stocks by signal descending, buys whole board lots, and
 fills each stock up to the applicable security, industry, and remaining-cash
@@ -108,7 +117,16 @@ replacement-turnover cap equal to 2% of configured capital. Final value may be
 within 0.5% of nominal peak from the theoretical timing amount; inside that
 band the optimizer maximizes the stock signal while preserving security,
 industry, whole-lot, and T+1 constraints.
-The intraday state schema remains version 3, and the next session's `0930`
+At `0936` and `1310`, halted and limit-up holdings are frozen across both
+locked phases. Limit-down securities cannot be bought, but an existing holding
+may be sold normally if the optimizer chooses to reduce it; the status never
+forces liquidation and never changes `sellable_number`. `1035` and `1405`
+publish those locked decisions without reloading market state.
+
+The intraday state schema is version 4 for newly started trading days. `0930`
+commits the tradability policy/source contract and both planning stages reject
+same-day contract changes. An in-progress version-3 day is not migrated; its
+already locked release plan can still be published. The next session's `0930`
 continues from the preceding session's committed final `1405` target. See
 [INTRADAY_REBALANCE.md](INTRADAY_REBALANCE.md) for the committed timing
 contract, formulas, T+1 state, output files, warnings, and scheduling commands.
